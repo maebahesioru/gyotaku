@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "webfossil capture",
+  "version": "0.1.0",
+  "description": "ログイン済みの頁をそのまま描いた形で webfossil に魚拓を頼む",
+  "permissions": ["activeTab", "scripting", "cookies"],
+  "host_permissions": ["http://127.0.0.1:8099/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "この頁を魚拓する" }
+}

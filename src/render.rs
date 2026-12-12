@@ -1,0 +1,386 @@
+//! レンダーモード: JS を実行した後の DOM を得る。
+//!
+//! JS で組み立てられる UI（SPA、X のタイムライン等）は、素の HTML を魚拓にすると
+//! 中身が空の殻になる。ここではヘッドレス Chrome を一度起動し、描画が済んだ DOM を
+//! 標準出力から受け取る。CDP を持たないので追加依存は無く、プロセスの寿命も短い。
+//!
+//! 速度について: X のポストで実測 5.1〜6.2 秒（--virtual-time-budget=12000）。
+//! 素の取得が 0.2 秒程度なので、レンダーモードは明確に重い。よって既定は auto
+//! （JS 依存と判定できた時だけ発動）にしてある。
+//!
+//! 予算は 2 段構え。まず既定予算で描き、結果が「まだ殻のまま」なら一度だけ
+//! 大きい予算で描き直す。予算を常に大きくすると、遅いサイト（ikioi-ranking.com は
+//! 実測 +7.1 秒）を毎回待たせることになるため、必要な時だけ払う。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use anyhow::{bail, Result};
+
+/// 既定の描画待ち（仮想時間ミリ秒）。
+///
+/// X のポストは 4000 と 2000 で品質差が無かったが、遅れて差し込まれる UI を持つ
+/// サイトでは足りない（実測: ikioi-ranking.com は 4000 だと上部のタグ列が出ず、
+/// 12000 で出た）。仮想時間は実時間と別物で、4000 と 12000 の実測はどちらも
+/// 3.4〜3.7 秒だった（待ちの大半が通信なので、予算を増やしても遅くならない）。
+pub const DEFAULT_BUDGET_MS: u32 = 12000;
+/// 1 回目で殻のままだった時の追い予算。
+///
+/// 実測（YouTube の watch ページ、`ytd-watch-flexy` が出たかで判定）:
+/// 12000 は 0/1、30000 は 1/3（実時間 3.0〜5.6 秒）、60000 は 3/3
+/// （実時間 7.6〜16.4 秒）。30000 では取りこぼすので 60000 を採る。
+/// 殻のときだけ払うので、通常のサイトはこの予算を払わない。
+pub const DEEP_BUDGET_MS: u32 = 60000;
+/// 偽装する UA。既定の HeadlessChrome UA だと X は 403 を返す（実測）。
+pub const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+
+const MODE_OFF: u8 = 0;
+const MODE_AUTO: u8 = 1;
+const MODE_ALWAYS: u8 = 2;
+
+static MODE: AtomicU8 = AtomicU8::new(MODE_AUTO);
+
+/// CLI の --render を受け取る。auto|off|always 以外は auto。
+pub fn set_mode(spec: &str) {
+    let mode = match spec.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "never" => MODE_OFF,
+        "always" | "on" | "force" => MODE_ALWAYS,
+        _ => MODE_AUTO,
+    };
+    MODE.store(mode, Ordering::Relaxed);
+}
+
+pub fn mode_label() -> &'static str {
+    match MODE.load(Ordering::Relaxed) {
+        MODE_OFF => "off",
+        MODE_ALWAYS => "always",
+        _ => "auto",
+    }
+}
+
+/// レンダーに使う Chrome の実体。WEBFOSSIL_CHROME が最優先。
+pub fn chrome_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("WEBFOSSIL_CHROME") {
+        let p = p.trim().to_string();
+        if !p.is_empty() {
+            let pb = PathBuf::from(&p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    const CANDIDATES: [&str; 6] = [
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/opt/google/chrome/chrome",
+        "/snap/bin/chromium",
+    ];
+    for c in CANDIDATES {
+        let pb = PathBuf::from(c);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+/// 素の HTML だけでは中身が組み上がらない（＝JS 描画前提の）ページかどうか。
+///
+/// 判定は「見出し級のテキストが極端に少ない」＋「典型マーカーがある」の組み合わせ。
+/// 片方だけだと、文章が短いだけの静的ページや、たまたま id="root" を持つページで
+/// 無駄に 6 秒かけることになる。
+pub fn looks_script_driven(html: &str) -> bool {
+    const MARKERS: [&str; 12] = [
+        "react-root",
+        "__NEXT_DATA__",
+        "__NUXT__",
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id=\"__next\"",
+        "ng-version",
+        "data-reactroot",
+        "enable JavaScript",
+        "js-app",
+        "window.__INITIAL_STATE__",
+    ];
+    let lower = html.to_ascii_lowercase();
+    let marker = MARKERS.iter().any(|m| lower.contains(&m.to_ascii_lowercase()));
+    let text_len = visible_text_chars(html);
+    if text_len < 200 {
+        return true;
+    }
+    marker && text_len < 1200
+}
+
+/// JS スライダー（bxSlider / slick / swiper 等）の初期化で組み上がる頁かどうか。
+///
+/// 素の HTML にはスライドの器だけがあり、実測の高さや複製スライドは JS の
+/// 初期化が作る。描かずに保存すると高さ 0 で潰れ、直後の本文が上に重なる
+/// （実測: entry.uuum.jp、bxSlider のヒーロー）。マーカーは各ライブラリの
+/// クラス名・初期化関数の綴りで、サイト名には寄せない。
+pub fn has_js_slider(html: &str) -> bool {
+    const MARKERS: [&str; 8] = [
+        "bxslider",
+        "bx-wrapper",
+        "slick-",
+        "swiper-",
+        "owl-carousel",
+        "splide",
+        "flickity",
+        "glide__",
+    ];
+    let lower = html.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::has_js_slider;
+
+    #[test]
+    fn slider_libraries_trigger_a_render() {
+        assert!(has_js_slider("<div class=\"bx-wrapper\"><ul class=\"bxslider\">"));
+        assert!(has_js_slider("<div class=\"swiper-container\">"));
+        assert!(has_js_slider("<div class=\"slick-list\">"));
+        assert!(!has_js_slider("<div class=\"hero\"><h1>UUUM NETWORK</h1></div>"));
+    }
+}
+
+/// 素の HTML のままだと本文が薄すぎる（＝描画で増える見込みがある）ページかどうか。
+///
+/// [`looks_script_driven`] は「殻」を狙い撃つ判定なので、静的な markup を
+/// そこそこ持ちながら一覧や本文を JS で後から差し込む頁を取りこぼす。
+/// 実測: ヤフオクは素の HTML で可視 2,071 字・要素 894（描画後 9,983 字）、
+/// ニコニコは 475 字・要素 693（描画後 3,241 字）、じゃらんは 1,335 字
+/// （描画後 2,008 字）。どれもマーカーが無いので描画されず、殻のまま保存されていた。
+///
+/// ここでは「本文がそもそも少ない」か「要素の割に本文が少ない」を見る。
+/// 要素がごく少ない頁（about 程度の静的頁）は描いても増えないので対象外。
+pub fn looks_thin(html: &str) -> bool {
+    let text_len = visible_text_chars(html);
+    let elements = element_count(html);
+    if elements < 60 {
+        return false;
+    }
+    if text_len < THIN_TEXT_CHARS {
+        return true;
+    }
+    // 要素 1 個あたり 2.4 字未満は「器だけ」の典型（実測: ヤフオク 2.3 字）。
+    text_len * 5 < elements * 12
+}
+
+/// これ未満の本文しか無い頁は、描画で増える見込みがあると見なす。
+const THIN_TEXT_CHARS: usize = 1500;
+
+/// 要素数（開始タグの数）を数える。厳密な DOM ではなく、
+/// 「この頁はそもそも小さいのか」の判定にしか使わない。
+pub fn element_count(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut n = 0usize;
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'<' {
+            if let Some(c) = bytes.get(i + 1) {
+                if c.is_ascii_alphabetic() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// タグと script/style の中身を落として数える、雑な可視テキストの文字数。
+/// 発動判定にしか使わないので厳密でなくてよい。
+fn visible_text_chars(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let mut kept = String::with_capacity(html.len().min(1 << 20));
+    let mut i = 0usize;
+    while i < html.len() {
+        let Some(rel) = lower[i..].find('<') else { break };
+        let start = i + rel;
+        kept.push_str(&html[i..start]);
+        let (close, skip_body) = if lower[start..].starts_with("<script") {
+            ("</script>", true)
+        } else if lower[start..].starts_with("<style") {
+            ("</style>", true)
+        } else {
+            ("", false)
+        };
+        if skip_body {
+            match lower[start..].find(close) {
+                Some(end) => i = start + end + close.len(),
+                None => {
+                    i = html.len();
+                    break;
+                }
+            }
+        } else {
+            match lower[start..].find('>') {
+                Some(end) => i = start + end + 1,
+                None => {
+                    i = html.len();
+                    break;
+                }
+            }
+        }
+    }
+    if i < html.len() {
+        kept.push_str(&html[i..]);
+    }
+    kept.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// 開始タグの直後が閉じタグかどうか（コメントと空白は読み飛ばす）。
+///
+/// YouTube は器の開始タグの直後に `<!--css-build:shady-->` のようなコメントを
+/// 吐くので、単純な `trim_start().starts_with("</")` では空の殻を検出できない。
+fn starts_with_close_tag(rest: &str) -> bool {
+    let mut s = rest;
+    loop {
+        s = s.trim_start();
+        if let Some(tail) = s.strip_prefix("<!--") {
+            match tail.find("-->") {
+                Some(end) => {
+                    s = &tail[end + 3..];
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        return s.starts_with("</");
+    }
+}
+
+/// 描画結果が「まだ殻のまま」かどうか。
+///
+/// 2 回目（大きい予算）を回すかの判定に使う。殻の判定は 2 通り:
+/// - 可視テキストが極端に少ない（本文が組み上がっていない）
+/// - ページ本体の器（`#page-manager` など）が空タグのまま
+///
+/// 素の HTML と比べて文字数が増えていない場合も殻とみなす（描画が空振りした）。
+pub fn looks_unrendered(dom: &str, plain_text_len: usize) -> bool {
+    let text_len = visible_text_chars(dom);
+    if text_len < 200 {
+        return true;
+    }
+    // 素の HTML と同文でも、本文が揃っていれば描画は空振りではない
+    // （サーバー描画の頁は描画後も同文で、追い描画が毎回空振りになる）。
+    // 殻とみなすのは、描画で本文が半分以下に減ったときだけ。
+    if text_len.saturating_mul(2) < plain_text_len {
+        return true;
+    }
+    // 器だけあって中身が無い型（YouTube の ytd-page-manager 等）。
+    has_empty_shell(dom)
+}
+
+/// ページ本体の器（`#page-manager`・`#root` など）が空タグのまま残っているか。
+///
+/// 属性の並び順はサイト次第（YouTube は class が id より先に来る）なので、
+/// 開始タグ全体を文字列一致で探さず、id だけを手掛かりに開始タグを遡る。
+pub fn has_empty_shell(dom: &str) -> bool {
+    const EMPTY_SHELL_IDS: [&str; 4] = [
+        "id=\"page-manager\"",
+        "id=\"root\"",
+        "id=\"app\"",
+        "id=\"__next\"",
+    ];
+    let lower = dom.to_ascii_lowercase();
+    EMPTY_SHELL_IDS.iter().any(|marker| {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let at = from + rel;
+            // 開始タグの先頭まで遡る。
+            let Some(tag_start) = lower[..at].rfind('<') else {
+                return false;
+            };
+            // その id が開始タグの外（本文やコメント中）なら読み飛ばす。
+            let Some(rel_end) = lower[at..].find('>') else {
+                return false;
+            };
+            let tag_end = at + rel_end + 1;
+            let head = &lower[tag_start..tag_end];
+            if !head.starts_with('<') || head.starts_with("</") {
+                from = tag_end;
+                continue;
+            }
+            // 開始タグの直後が即閉じなら中身が無い。
+            //
+            // 直後にコメントや空白が挟まる形もある（YouTube は
+            // `<ytd-page-manager ...><!--css-build:shady-->...</ytd-page-manager>`
+            // のように CSS ビルド用コメントを吐く）。コメントを読み飛ばしてから
+            // 判定しないと、中身が空の殻を取りこぼす（実測: 予算 12000 の
+            // YouTube watch はこれで「描画済み」と誤判定され、追い描画が
+            // 発動しなかった）。
+            if starts_with_close_tag(&lower[tag_end..]) {
+                return true;
+            }
+            from = tag_end;
+        }
+        false
+    })
+}
+
+/// コメント欄の器だけがあって、中身が 1 件も無いかどうか。
+///
+/// コメントは遅れて読まれる（実測: YouTube の watch は予算 12000 で 0 件、
+/// 60000 で 160 件）。本文が組み上がっていてもコメントだけ空の状態があるので、
+/// 殻判定とは別にこれを見て追い描画へ落とす。
+pub fn comments_empty(dom: &str) -> bool {
+    let lower = dom.to_ascii_lowercase();
+    if !lower.contains("id=\"comments\"") && !lower.contains("id='comments'") {
+        return false;
+    }
+    const ITEM_MARKERS: [&str; 4] = [
+        "ytd-comment-thread-renderer",
+        "comment-thread",
+        "data-comment-id",
+        "itemprop=\"comment\"",
+    ];
+    !ITEM_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// 素の HTML の可視文字数（`looks_unrendered` に渡す比較値）。
+pub fn plain_text_len(html: &str) -> usize {
+    visible_text_chars(html)
+}
+
+/// 予算を指定して描画後の DOM を返す。
+///
+/// 中身の描画は CDP 経路（`cdp::dump_dom`）に任せる。`--dump-dom` はヘッドレスの
+/// コマンドハンドラが頁を読む作りで、systemd ユニットの中では常に
+/// `net::ERR_NETWORK_CHANGED` になって空文字が返る（実測）。同じ Chrome でも
+/// `--remote-debugging-pipe` で繋げば読めるので、取得の描画はそちらで行う。
+///
+/// `budget_ms` は仮想時間ではなく「頁が動き出すまで黙って待つ実時間」として扱う。
+/// `pre` に先に起動しておいた Chrome（`cdp::prefetch`）を渡すと、
+/// その接続をそのまま使う。素の HTML の取得と Chrome の起動は互いに
+/// 依存しないので、取得の裏で起動と接続だけ済ませておける。頁を開く
+/// （navigate）のは描画が要ると決まってから＝描画しない頁で二度読まない。
+pub async fn render_dom_with_budget(
+    url: &str,
+    budget_ms: u32,
+    pre: Option<crate::cdp::Prefetch>,
+) -> Result<String> {
+    if chrome_path().is_none() {
+        bail!("Chrome が見つかりません（WEBFOSSIL_CHROME で指定できます）");
+    }
+    crate::cdp::dump_dom_with(url, budget_ms as u64, false, pre).await
+}
+
+/// 予算を指定して、押すところまで込みの DOM を返す。
+///
+/// 素の HTML に押すべきものが見えている頁は、描画段と操作段で Chrome を二度
+/// 起動していた。一度で済ませるための入口。
+pub async fn render_dom_interactive_with_budget(
+    url: &str,
+    budget_ms: u32,
+    pre: Option<crate::cdp::Prefetch>,
+) -> Result<String> {
+    if chrome_path().is_none() {
+        bail!("Chrome が見つかりません（WEBFOSSIL_CHROME で指定できます）");
+    }
+    crate::cdp::dump_dom_with(url, budget_ms as u64, true, pre).await
+}

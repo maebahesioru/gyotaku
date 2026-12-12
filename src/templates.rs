@@ -1,0 +1,556 @@
+use crate::db::{ArchiveMeta, SearchHit};
+use crate::util;
+
+/* 外枠（ヘッダー・一覧・フッター）の CSS は丸ごと @layer g-chrome に入れる。
+   カスケードレイヤーは「後から宣言された層ほど強い」ので、魚拓したページ自身の
+   CSS（Tailwind v4 は base/components/utilities の3層を持つ）が必ず勝つ。
+   これが無いと、ここの素の a / button / * が魚拓の中身にも当たって元サイトの
+   見た目が壊れる（実測: X のロゴが金色の丸、いいね等が金色の楕円になった）。
+   外枠の要素は魚拓側の CSS が .g-page 配下に閉じているため影響を受けない。 */
+pub const CSS: &str = r#"@layer g-chrome{:root{--bg:#12110f;--bg2:#191713;--fg:#e8e2d6;--dim:#a39a89;--line:#2e2a24;--acc:#c8a25a;--warn:#d98b5f}
+*{box-sizing:border-box}
+/* 魚拓した中身はブラウザ既定（content-box）に戻す。外枠の都合で * を border-box に
+   しているが、それが中身にも効くと、幅と padding を足し算で設計している古いサイトの
+   レイアウトが崩れる（実測: ikioi-ranking.com の #main{width:982px;padding:5px 35px} が
+   912px に痩せ、float していた右サイドバーが本文の下まで落ちた）。
+   この規則を「層の中」に置くのが肝。層の中なら、サイト側が自前で宣言した box-sizing
+   （Tailwind の preflight など）に必ず負けるので、サイトが宣言していないときだけ
+   content-box に戻る＝ブラウザ既定と同じ挙動になる。層の外に置くと Tailwind の
+   preflight（層の中）に勝ってしまい、w-full + px-6 のような border-box 前提の
+   レイアウトが padding の分だけ膨らんで右端が切れる（実測: X のポスト魚拓で
+   サイドバーのカードが right=1408 まで伸びてクリップされた）。 */
+.g-page,.g-page *{box-sizing:content-box}
+html{-webkit-text-size-adjust:100%}
+/* 土台の body 規則は外枠ページ専用（g-app）。魚拓ページの body.g-body まで暗色に
+   染めると、元サイトが body を透過にしている場合、全面の透け先が白から自前の
+   暗色に変わってしまう（実測: entry.uuum.jp の魚拓で、透過率の高い淡青セクション
+   の黒文字が読めなくなった）。 */
+body.g-app{margin:0;background:var(--bg);color:var(--fg);font-family:"Hiragino Mincho ProN","Yu Mincho",YuMincho,"Noto Serif JP",serif;line-height:1.75;font-size:16px}
+a{color:var(--acc);text-decoration:none;border-bottom:1px solid rgba(200,162,90,.35)}
+a:hover{border-bottom-color:var(--acc)}
+.g-wrap{max-width:none;margin:0;padding:18px 20px 64px}
+.g-home{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:44px;align-items:start}
+.g-main{min-width:0}
+.g-side{min-width:0}
+.g-side .g-sec{margin-top:0;border-top:none;padding-top:0}
+.g-side .g-sec+.g-sec{margin-top:34px;border-top:1px solid var(--line);padding-top:26px}
+html body .g-page{max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 12px !important;border:0 !important}
+.g-hostlink{border:none;color:var(--dim)}
+.g-hostlink:hover{color:var(--acc)}
+.g-brand{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}
+.g-brand h1{font-size:26px;margin:0;letter-spacing:.22em;font-weight:600}
+.g-brand span{color:var(--dim);font-size:12px;letter-spacing:.18em}
+.g-lead{color:var(--dim);margin:0 0 26px;font-size:14px}
+.g-form{margin:0 0 20px}
+.g-row{display:flex;gap:10px;flex-wrap:wrap}
+/* 外枠 UI の見た目は .g-form / .g-btn に限定する。素の button / input に書くと
+   魚拓したページの中身（.g-page 配下）のボタンまで金色に染まって元サイトの見た目が壊れる
+   （X の「Appleのアカウントで続ける」や いいね等のアイコンが該当）。 */
+.g-form input[type=url],.g-form input[type=text]{flex:1 1 320px;min-width:0;background:var(--bg2);border:1px solid var(--line);color:var(--fg);padding:14px 16px;font-size:16px;font-family:inherit;border-radius:2px}
+.g-form input:focus{outline:none;border-color:var(--acc)}
+.g-btn{background:var(--acc);color:#16130d;border:none;padding:14px 26px;font-size:15px;font-family:inherit;letter-spacing:.12em;cursor:pointer;border-radius:2px}
+.g-btn:hover{filter:brightness(1.08)}
+.g-modes{display:flex;gap:20px;margin:16px 0 0;color:var(--dim);font-size:13px}
+.g-modes label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.g-sec{margin-top:40px;border-top:1px solid var(--line);padding-top:22px}
+.g-sec h2{font-size:13px;letter-spacing:.2em;color:var(--dim);font-weight:400;margin:0 0 14px}
+.g-sec p{margin:0 0 10px;font-size:14px;color:#cfc7b7}
+.g-list{list-style:none;padding:0;margin:0;font-size:14px;color:#cfc7b7}
+.g-list li{padding:4px 0 4px 18px;position:relative}
+.g-list li:before{content:"";position:absolute;left:2px;top:14px;width:5px;height:1px;background:var(--acc)}
+.g-links{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--dim);margin-top:14px}
+.g-card{border:1px solid var(--line);background:var(--bg2);padding:24px;border-radius:2px;margin:0 0 20px}
+.g-card h2{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:.04em}
+.g-mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all}
+.g-token{display:block;background:#0d0c0a;border:1px dashed var(--warn);color:#f0d9c2;padding:16px;margin:10px 0 6px}
+.g-warn{color:var(--warn);font-size:13px}
+.g-rowline{display:flex;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line);padding:8px 0;font-size:13px}
+.g-rowline span:first-child{color:var(--dim)}
+.g-rowline span:last-child{text-align:right;word-break:break-all}
+.g-rowline a{color:var(--acc);border-bottom:1px solid rgba(200,162,90,.45);overflow-wrap:anywhere}
+.g-rowline a:hover{border-bottom-color:var(--acc);color:#e0bb78}
+.g-note a{color:var(--acc);border-bottom:1px solid rgba(200,162,90,.5);padding-bottom:1px}
+.g-note a:hover{color:#e0bb78;border-bottom-color:#e0bb78}
+.g-err{border-left:2px solid var(--warn);padding:8px 0 8px 16px;color:#e8c3a8}
+.g-bar{display:flex;align-items:center;gap:10px;flex-wrap:nowrap;overflow:hidden;padding:3px 14px;min-height:26px;background:#0d0c0a;border-bottom:1px solid var(--line)}
+.g-bar-in{display:contents}
+.g-mark{color:var(--acc);letter-spacing:.2em;font-size:11px;flex:0 0 auto}
+.g-host{color:var(--dim);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:26vw}
+.g-nav{order:1;margin-left:auto;display:flex;gap:12px;font-size:10.5px;letter-spacing:.06em;flex:0 0 auto}
+.g-nav a{border:none;color:var(--dim)}
+.g-nav a.on{color:var(--acc)}
+/* バーのURL欄。魚拓頁から1行で次の魚拓を取れる。 */
+.g-quick{order:1;display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;margin-left:10px}
+.g-quick input[type=url]{width:190px;min-width:0;height:20px;font-size:10.5px;letter-spacing:.02em;background:#16130d;border:1px solid var(--line);color:var(--fg);padding:0 7px;border-radius:2px;font-family:inherit}
+.g-quick input[type=url]::placeholder{color:#6f6759}
+.g-quick input[type=url]:focus{outline:none;border-color:var(--acc)}
+.g-quick button{height:20px;font-size:10px;letter-spacing:.08em;background:none;border:1px solid var(--line);color:var(--acc);padding:0 8px;border-radius:2px;cursor:pointer;font-family:inherit}
+.g-quick button:hover{border-color:var(--acc);background:#16130d}
+.g-meta{display:flex;align-items:center;gap:8px;flex:0 1 auto;min-width:0;overflow:hidden;white-space:nowrap;padding:0;margin:0;max-width:none;color:#8d8473;font-size:10px;letter-spacing:.04em}
+.g-dot{width:3px;height:3px;background:var(--line);border-radius:50%;align-self:center;flex:0 0 auto}
+.g-note{max-width:none;margin:0;padding:3px 14px;background:#0d0c0a;color:#8d8473;font-size:10px;line-height:1.5;display:flex;gap:10px;flex-wrap:nowrap;align-items:center;white-space:nowrap;overflow:hidden}
+.g-canonical{margin-left:auto;font-family:ui-monospace,monospace;font-size:10px;opacity:.8}
+.g-content{max-width:none;margin:0;padding:0;overflow-wrap:break-word;display:flow-root;overflow:clip}
+.g-content img:not(.g-page *){max-width:100%;height:auto}
+.g-content pre:not(.g-page *){overflow:auto;background:#0d0c0a;padding:14px;border:1px solid var(--line);font-size:12px}
+.g-content table:not(.g-page *){max-width:100%;border-collapse:collapse}
+.g-content td:not(.g-page *),.g-content th:not(.g-page *){border:1px solid var(--line);padding:6px}
+.g-text{max-width:none;margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:15px;background:none;border:none;padding:0}
+.g-foot{max-width:none;margin:0;padding:14px 20px 40px;background:#0d0c0a;border-top:1px solid var(--line);color:#6f6759;font-size:10px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.g-search{margin:0 0 8px}
+.g-count{color:var(--dim);font-size:12px;letter-spacing:.08em;margin:0 0 10px}
+.g-hit{border-bottom:1px solid var(--line);padding:14px 0}
+.g-hit h3{margin:0 0 4px;font-size:16px;font-weight:600;letter-spacing:.02em}
+.g-hit h3 a{border:none}
+.g-url{color:#8d8473;font-size:11px;margin:0 0 5px}
+.g-snip{font-size:13px;color:#cfc7b7;margin:0 0 6px;line-height:1.7;word-break:break-word}
+.g-snip mark{background:none;color:var(--acc);border-bottom:1px solid var(--acc)}
+.g-hitmeta{color:#6f6759;font-size:11px}
+.g-empty{color:var(--dim);font-size:13px;margin:10px 0}
+.g-pager{display:flex;gap:16px;align-items:center;margin-top:22px;font-size:13px;color:var(--dim)}
+.g-pagernow{color:#6f6759;font-size:12px}
+.g-hist{background:#0d0c0a;border-bottom:1px solid var(--line)}
+.g-hist-in{max-width:none;margin:0;padding:3px 14px;display:flex;gap:6px;align-items:center;overflow-x:auto;font-size:10px;color:var(--dim);white-space:nowrap}
+.g-hist b{color:var(--acc);font-weight:400;letter-spacing:.18em;margin-right:4px}
+.g-chip{border:1px solid var(--line);border-radius:2px;padding:1px 7px;color:var(--dim);font-family:ui-monospace,monospace;font-size:10px}
+.g-chip:hover{border-color:var(--acc);color:var(--acc)}
+.g-chip.now{border-color:var(--acc);background:var(--acc);color:#16130d}
+.g-histmore{margin-left:auto;border:none;color:var(--acc)}
+@media(max-width:980px){.g-home{grid-template-columns:minmax(0,1fr);gap:0}.g-side .g-sec{margin-top:40px;border-top:1px solid var(--line);padding-top:22px}}
+@media(max-width:760px){.g-bar{flex-wrap:wrap;gap:4px 10px;padding:4px 12px}.g-nav{order:0;margin-left:0;width:100%;font-size:10px;gap:12px;letter-spacing:.04em}.g-quick{order:0;margin-left:0;width:100%}.g-quick input[type=url]{flex:1 1 auto;width:auto}.g-host{max-width:100%}.g-note{flex-wrap:wrap;white-space:normal;padding:4px 12px}.g-canonical{margin-left:0}.g-meta{flex-wrap:wrap;white-space:normal}.g-page{padding:0 10px}}
+@media(max-width:560px){.g-wrap{padding:12px 14px 48px}.g-page{min-height:auto;padding:0 10px}.g-hist-in{padding:2px 10px}.g-brand h1{font-size:24px}.g-canonical{display:none}}
+/* 魚拓の中身が書体を決めていない時に、外枠の body（明朝）を継承させない。
+   層の中に置くので、サイト自身が書体を指定していれば必ずそちらが勝つ。 */
+.g-page{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif}
+}
+/* ここから下は「魚拓した中身」に意図的に効かせる規則なので、層の外に置く。
+   層の中だと、サイト側 CSS の後発層（Tailwind の utilities など）に負けて
+   しまい、壊れ画像を隠す規則や動画の前面化が効かなくなる。 */
+/* contain:layout は「中身のレイアウトを外に漏らさない」ために入れていたが、
+   包含ブロックを作ってしまうため、中身が position:absolute で高さを外へ
+   伝えるサイト（YouTube の ytd-app は top:0;bottom:-2728px）で頁の高さが
+   足りず、スクロールできなくなる（コメントに到達できない）。
+   contain:style はスタイルの隔離だけを残し、包含ブロックを作らない。
+   transform:translateZ(0) は固定配置の基準を .g-page 内に閉じ込める役目で、
+   これが無いとサイトの position:fixed ヘッダーが魚拓の外枠に重なる。
+   ただし包含ブロックになった結果、画面外へ逃がしてある fixed の中身
+   （Bootstrap の offcanvas は translateX(100%) で待機する）まで頁の
+   スクロール幅に算入され、横スクロールバーが出る。ここで無条件に
+   overflow-x:clip を足すのはやめた（広い表やコードを横スクロールで読む
+   導線まで切ってしまうため）。配信時に viewer のスクリプトが、溢れの
+   原因が「画面外で待機している fixed/sticky・不可視要素」だけのときに
+   限って clip を当てる（実装は viewer.rs の条件付きクリップ）。 */
+.g-page{min-height:calc(100vh - 64px);padding:0 12px;overflow-wrap:break-word;background:#fff;color:CanvasText;color-scheme:light;contain:style;transform:translateZ(0)}
+.g-page img,.g-page video,.g-page iframe,.g-page table{max-width:100%}
+.g-page audio{width:100%}
+/* 取得できなかった画像は src を落として保存する。そのままだとブラウザが
+   壊れ画像アイコンを描いて「壊れたページ」に見えるので、場所ごと隠す
+   （alt テキストは HTML に残るので、テキスト抽出や AI からの参照は可能）。 */
+.g-page img:not([src]):not([srcset]){display:none}
+/* 動画は再生用の透明な覆いを被せてくるサイト（X など）がある。位置指定だけ相対に
+   変えて前面に出し、こちらの controls を直接触れるようにする。幅・高さの指定は
+   元のクラスに任せる（触ると元サイトのレイアウトが崩れる）。 */
+.g-page video.g-media{position:relative;z-index:20;background:#000}
+/* 取り出して差し込んだ動画（data-gyotaku-media）は、サイト側がプレイヤーごと
+   隠していても見せる。visibility は子で打ち消せるので、ここで可視に戻せば
+   祖先の visibility:hidden には勝てる（display:none の祖先があると不可）。
+   併せて位置も打ち消す: サイトのプレイヤーは JS で video を絶対配置し、親の
+   高さも JS で入れる（YouTube は video に top:-433px をインラインで書き、
+   .html5-video-container の高さが 0 のまま）。script を止めている魚拓では
+   その値だけが残るので、通常フローに戻して枠の幅いっぱいに収める。 */
+[data-gyotaku-media]{visibility:visible!important;opacity:1!important;position:relative!important;top:0!important;left:0!important;width:100%!important;height:auto!important;display:block!important}
+/* ビューア側スクリプト（nonce 付きで魚拓頁だけに実行を許す）が、サイト純正の
+   プレイヤー UI をそのまま操作できるようにするための最小限の見た目。
+   ブラウザ標準の操作子（controls）は配線の成否にかかわらず出さない。出すと
+   サイトの操作バーと二重になるため、失敗時（data-gy-viewer="fallback"）は
+   video 自体のクリックで再生できるようにしてある。バーや進捗線を自前で
+   描くとサイト純正の操作子と二重になるので、見た目は一切足さない（進捗は
+   サイト純正の再生済み部分だけを進める）。 */
+video[data-gyotaku-media]::-webkit-media-controls{display:none!important}
+[data-gy-viewer="fallback"] video[data-gyotaku-media]{cursor:pointer}
+/* 音量スライダーは元サイトの JS がホバーで開く（.ytp-volume-panel の幅を 0 から
+   40px へ広げる）が、魚拓ではスクリプトを止めているので永久に幅 0 のままで、
+   クリックもホバーも届かない。純正の見た目をそのまま使いたいだけなので、
+   折り畳みを開くぶんだけ CSS で肩代わりする（自前のバーは描かない）。 */
+[data-gy-vol]{width:40px!important}
+[data-gy-play],[data-gy-mute],[data-gy-full],[data-gy-seek],[data-gy-vol]{cursor:pointer}"#;
+
+pub fn layout(title: &str, inner: &str) -> String {
+    format!(
+        "<!doctype html>
+<html lang='ja'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<meta name='robots' content='noindex,nofollow,noarchive'>
+<title>{}</title><link rel='stylesheet' href='/style.css'></head>
+<body class='g-app'><div class='g-wrap'>{}</div></body></html>",
+        util::escape(title),
+        inner
+    )
+}
+
+fn display_title(m: &ArchiveMeta) -> String {
+    if m.title.trim().is_empty() {
+        m.url.clone()
+    } else {
+        m.title.clone()
+    }
+}
+
+fn host_cell(host: &str) -> String {
+    if host.trim().is_empty() {
+        return String::from("&nbsp;");
+    }
+    format!(
+        "<a class='g-hostlink' href='/host/{}'>{}</a>",
+        util::urlencode(host),
+        util::escape(host)
+    )
+}
+
+fn item_rows(items: &[ArchiveMeta]) -> String {
+    if items.is_empty() {
+        return "<p class='g-empty'>まだ魚拓はありません。上の欄にURLを入れて最初の1枚を作れます。</p>".to_string();
+    }
+    let mut out = String::from("<div class='g-hits'>");
+    for m in items {
+        out.push_str(&format!(
+            "<div class='g-hit'><h3><a href='/a/{id}'>{title}</a></h3>
+<div class='g-url g-mono'>{url}</div>
+<div class='g-hitmeta'>{host} ・ <time datetime='{dt}'>{created}</time> ・ {size} ・ 素材{res}点</div></div>",
+            id = util::escape(&m.id),
+            title = util::escape(&display_title(m)),
+            url = util::escape(&m.url),
+            host = host_cell(&m.host),
+            created = util::local_human(m.created_at),
+            dt = util::rfc3339(m.created_at),
+            size = util::format_bytes(m.size),
+            res = m.resource_count
+        ));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn mark_snippet(raw: &str) -> String {
+    util::escape(raw)
+        .replace("&lt;&lt;", "<mark>")
+        .replace("&gt;&gt;", "</mark>")
+}
+
+fn hit_rows(hits: &[SearchHit]) -> String {
+    if hits.is_empty() {
+        return "<p class='g-empty'>一致する魚拓はありませんでした。</p>".to_string();
+    }
+    let mut out = String::from("<div class='g-hits'>");
+    for h in hits {
+        let m = &h.meta;
+        let mut snip = String::new();
+        if !h.snippet.trim().is_empty() {
+            snip = format!("<div class='g-snip'>{}</div>", mark_snippet(&h.snippet));
+        }
+        out.push_str(&format!(
+            "<div class='g-hit'><h3><a href='/a/{id}'>{title}</a></h3>
+<div class='g-url g-mono'>{url}</div>{snip}
+<div class='g-hitmeta'>{host} ・ <time datetime='{dt}'>{created}</time> ・ {size} ・ 素材{res}点</div></div>",
+            id = util::escape(&m.id),
+            title = util::escape(&display_title(m)),
+            url = util::escape(&m.url),
+            snip = snip,
+            host = host_cell(&m.host),
+            created = util::local_human(m.created_at),
+            dt = util::rfc3339(m.created_at),
+            size = util::format_bytes(m.size),
+            res = m.resource_count
+        ));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn pager_link(path: &str, q: Option<&str>, offset: usize) -> String {
+    match q {
+        Some(q) => format!("{path}?q={}&offset={offset}", util::urlencode(q)),
+        None => format!("{path}?offset={offset}"),
+    }
+}
+
+fn pager(path: &str, q: Option<&str>, total: u64, limit: usize, offset: usize) -> String {
+    let limit = limit.max(1);
+    let total = total as usize;
+    if total <= limit {
+        return String::new();
+    }
+    let mut out = String::from("<div class='g-pager'>");
+    if offset > 0 {
+        out.push_str(&format!("<a href='{}'>前へ</a>", pager_link(path, q, offset.saturating_sub(limit))));
+    }
+    let page = offset / limit + 1;
+    let pages = (total + limit - 1) / limit;
+    out.push_str(&format!("<span class='g-pagernow'>{} / {} ページ</span>", page, pages));
+    if offset + limit < total {
+        out.push_str(&format!("<a href='{}'>次へ</a>", pager_link(path, q, offset + limit)));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn search_pager(q: &str, seen: usize, limit: usize, offset: usize) -> String {
+    let limit = limit.max(1);
+    let mut out = String::from("<div class='g-pager'>");
+    let mut any = false;
+    if offset > 0 {
+        out.push_str(&format!("<a href='{}'>前へ</a>", pager_link("/search", Some(q), offset.saturating_sub(limit))));
+        any = true;
+    }
+    if seen >= limit {
+        out.push_str(&format!("<a href='{}'>次へ</a>", pager_link("/search", Some(q), offset + limit)));
+        any = true;
+    }
+    if !any {
+        return String::new();
+    }
+    out.push_str(&format!("<span class='g-pagernow'>{} 件目から</span>", offset + 1));
+    out.push_str("</div>");
+    out
+}
+
+fn privacy_section() -> &'static str {
+    r#"<div class='g-sec'><h2>この場所について</h2>
+<ul class='g-list'>
+<li>依頼者のIPアドレス・User-Agent・Refererは保存しません</li>
+<li>Cookieを使わず、アクセスログも残しません</li>
+<li>複製から外部への通信はCSPで遮断しています</li>
+<li>複製のIDは推測できない乱数で、検索エンジンには登録されません</li>
+<li>削除は作成時に一度だけ発行されるトークンで行えます</li>
+</ul>
+<div class='g-links'><a href='/llms.txt'>llms.txt</a><a href='/openapi.json'>OpenAPI</a><a href='/mcp/server-card'>MCP</a><a href='/auth.md'>auth.md</a><a href='/api/v1/archives'>API</a></div>
+</div>"#
+}
+
+fn agent_section() -> &'static str {
+    r#"<div class='g-sec'><h2>エージェントから使う</h2>
+<p>POST /api/v1/archives に {"url":"https://example.com"} を送ると、複製のIDと削除トークンが返ります。</p>
+<p>GET /api/v1/search?q=語 で保存済みの魚拓を検索でき、GET /api/v1/archives で新しい順の一覧を取れます。</p>
+<p>MCPを話すクライアントは POST /mcp に接続すると archive_url / get_archive / read_archive / delete_archive の4つを使えます。検索と一覧は GET /api/v1/search と GET /api/v1/archives です。</p>
+</div>"#
+}
+
+pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
+    let mut inner = String::from(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>ページを取得し、HTML・CSS・画像・動画・音声・スクリプトをまとめて保存します。取り込んだスクリプトは実行しません。</p>
+<div class='g-home'><div class='g-main'>
+<form class='g-form' method='post' action='/archive'>
+<div class='g-row'><input type='url' name='url' placeholder='https://example.com/article' required autofocus>
+<button type='submit' class='g-btn'>魚拓する</button></div>
+<div class='g-modes'>
+<label><input type='radio' name='mode' value='snapshot' checked> 見た目ごと保存</label>
+<label><input type='radio' name='mode' value='text'> 本文だけ保存</label>
+</div>
+</form>
+<form class='g-form g-search' method='get' action='/search'>
+<div class='g-row'><input type='text' name='q' placeholder='保存した魚拓を検索（3文字以上で本文も）'>
+<button type='submit' class='g-btn'>検索</button></div>
+</form>"#,
+    );
+    inner.push_str(&format!(
+        "<div class='g-sec'><h2>最近の魚拓</h2><p class='g-count'>全 {} 件</p>{}</div>",
+        total,
+        item_rows(recent)
+    ));
+    inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/api/v1/archives'>API</a></div>");
+    inner.push_str("</div><aside class='g-side'>");
+    inner.push_str(privacy_section());
+    inner.push_str(agent_section());
+    inner.push_str("</aside></div>");
+    layout("WebFossil — ページを保存する", &inner)
+}
+
+pub fn recent_page(items: &[ArchiveMeta], total: u64, limit: usize, offset: usize) -> String {
+    let mut inner = String::from(
+        "<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>保存した魚拓を新しい順に並べています。</p>",
+    );
+    inner.push_str(&format!(
+        "<div class='g-sec'><h2>魚拓の履歴</h2><p class='g-count'>全 {} 件</p>{}{}</div>",
+        total,
+        item_rows(items),
+        pager("/recent", None, total, limit, offset)
+    ));
+    inner.push_str("<div class='g-links'><a href='/'>戻る</a><a href='/search'>検索</a><a href='/api/v1/archives'>API</a></div>");
+    layout("魚拓の履歴 — WebFossil", &inner)
+}
+
+pub fn host_page(host: &str, items: &[ArchiveMeta], total: u64, limit: usize, offset: usize) -> String {
+    let he = util::escape(host);
+    let path = format!("/host/{}", util::urlencode(host));
+    let mut inner = format!(
+        "<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'><span class='g-mono'>{he}</span> の魚拓を新しい順に並べています。</p>"
+    );
+    inner.push_str(&format!(
+        "<div class='g-sec'><h2>{he} の履歴</h2><p class='g-count'>全 {} 件</p>{}{}</div>",
+        total,
+        item_rows(items),
+        pager(&path, None, total, limit, offset)
+    ));
+    inner.push_str("<div class='g-links'><a href='/recent'>すべての履歴</a><a href='/'>戻る</a><a href='/api/v1/archives'>API</a></div>");
+    layout(&format!("{host} の魚拓 — WebFossil"), &inner)
+}
+
+/// 履歴チップ用の短い現地時刻（表示は --tz、既定 JST）。
+fn short_time(ts: i64) -> String {
+    util::local_short(ts)
+}
+
+/// 同一URLの過去魚拓をチップ状に並べる。1件しかないときは何も出さない。
+pub fn history_strip(items: &[ArchiveMeta], total: u64, url_key: &str, current_id: &str) -> String {
+    if total < 2 || items.is_empty() {
+        return String::new();
+    }
+    let enc = util::urlencode(url_key);
+    let mut out = String::from("<div class='g-hist'><div class='g-hist-in'><b>このURL</b>");
+    for m in items {
+        let id = util::escape(&m.id);
+        if m.id == current_id {
+            out.push_str(&format!(
+                "<span class='g-chip now' title='{}'>{}</span>",
+                util::local_rfc3339(m.created_at),
+                short_time(m.created_at)
+            ));
+        } else {
+            out.push_str(&format!(
+                "<a class='g-chip' href='/a/{id}' title='{full} ・ {size}'>{when}</a>",
+                size = util::format_bytes(m.size),
+                full = util::local_rfc3339(m.created_at),
+                when = short_time(m.created_at)
+            ));
+        }
+    }
+    if total > items.len() as u64 {
+        out.push_str(&format!("<a class='g-histmore' href='/url/{enc}'>全 {total} 件</a>"));
+    }
+    out.push_str("</div></div>");
+    out
+}
+
+pub fn url_page(url_key: &str, items: &[ArchiveMeta], total: u64, limit: usize, offset: usize) -> String {
+    let ue = util::escape(url_key);
+    let host = util::host_of(url_key).unwrap_or_default();
+    let he = util::escape(&host);
+    let path = format!("/url/{}", util::urlencode(url_key));
+    let mut inner = String::from("<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>");
+    inner.push_str(&format!(
+        "<p class='g-lead'><span class='g-mono'>{ue}</span> の魚拓を新しい順に並べています。</p>"
+    ));
+    inner.push_str(&format!(
+        "<div class='g-sec'><h2>同じURLの履歴</h2><p class='g-count'>全 {} 件</p>{}{}</div>",
+        total,
+        item_rows(items),
+        pager(&path, None, total, limit, offset)
+    ));
+    let mut links = String::from("<div class='g-links'>");
+    if !host.is_empty() {
+        links.push_str(&format!("<a href='/host/{}'>{he} の履歴</a>", util::urlencode(&host)));
+    }
+    links.push_str("<a href='/recent'>すべての履歴</a><a href='/'>戻る</a></div>");
+    inner.push_str(&links);
+    layout("同じURLの履歴 — WebFossil", &inner)
+}
+
+pub fn search_page(q: &str, hits: &[SearchHit], limit: usize, offset: usize) -> String {
+    let qe = util::escape(q);
+    let mut inner = format!(
+        "<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>保存した魚拓を検索します。3文字以上なら本文も対象になります。</p>
+<form class='g-form g-search' method='get' action='/search'>
+<div class='g-row'><input type='text' name='q' value='{qe}' placeholder='検索語'>
+<button type='submit' class='g-btn'>検索</button></div>
+</form>"
+    );
+    if q.trim().is_empty() {
+        inner.push_str("<p class='g-empty'>検索語を入力してください。</p>");
+    } else {
+        inner.push_str(&format!(
+            "<div class='g-sec'><h2>検索結果</h2><p class='g-count'>「{}」の一致</p>{}{}</div>",
+            qe,
+            hit_rows(hits),
+            search_pager(q, hits.len(), limit, offset)
+        ));
+    }
+    inner.push_str("<div class='g-links'><a href='/recent'>履歴</a><a href='/'>戻る</a></div>");
+    layout("検索 — WebFossil", &inner)
+}
+
+pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
+    let id = util::escape(&meta.id);
+    let title = util::escape(&display_title(meta));
+    let url = util::escape(&meta.url);
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>保存しました。</p>
+<div class='g-card'>
+<h2><a href='/a/{id}'>{title}</a></h2>
+<div class='g-rowline'><span>元のURL</span><span class='g-mono'><a href='{url}' target='_blank' rel='noopener noreferrer nofollow'>{url}</a></span></div>
+<div class='g-rowline'><span>複製</span><span class='g-mono'><a href='/a/{id}' target='_blank' rel='noopener'>{base}/a/{id}</a></span></div>
+<div class='g-rowline'><span>保存日時</span><span><time datetime='{dt}'>{created}</time></span></div>
+<div class='g-rowline'><span>大きさ</span><span>{size}・素材{res}点</span></div>
+</div>
+<div class='g-card'>
+<h2>削除トークン</h2>
+<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>
+<code class='g-token g-mono'>{token}</code>
+<p class='g-warn'>このトークンは保存されず、SHA-256の照合にだけ使われます。</p>
+</div>
+<div class='g-links'><a href='/a/{id}'>複製を見る</a><a href='/a/{id}/markdown'>Markdown</a><a href='/a/{id}/text'>テキスト</a><a href='/a/{id}/delete'>削除する</a><a href='/'>戻る</a></div>"#,
+        id = id,
+        title = title,
+        url = url,
+        base = util::escape(base),
+        created = util::local_human(meta.created_at),
+        dt = util::rfc3339(meta.created_at),
+        size = util::format_bytes(meta.size),
+        res = meta.resource_count,
+        token = util::escape(token)
+    );
+    layout("保存しました — WebFossil", &inner)
+}
+
+pub fn deleted(id: &str) -> String {
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>削除しました。</p>
+<div class='g-card'><h2>複製 <span class='g-mono'>{}</span> を削除しました</h2>
+<p>保存されていたHTML・本文・素材はすべて消去されました。</p></div>
+<div class='g-links'><a href='/'>戻る</a></div>"#,
+        util::escape(id)
+    );
+    layout("削除しました — WebFossil", &inner)
+}
+
+pub fn delete_form(id: &str) -> String {
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>この複製を削除します。</p>
+<form method='post' action='/a/{id}/delete'>
+<input type='hidden' name='id' value='{id}'>
+<div class='g-row'><input type='text' name='token' placeholder='削除トークン' required autocomplete='off'></div>
+<p><button type='submit' class='g-btn'>削除する</button></p>
+</form>
+<div class='g-links'><a href='/a/{id}'>戻る</a></div>"#,
+        id = util::escape(id)
+    );
+    layout("削除 — WebFossil", &inner)
+}
+
+pub fn error(status: &str, message: &str) -> String {
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>{status}</p>
+<div class='g-err'>{msg}</div>
+<div class='g-links'><a href='/'>戻る</a><a href='/recent'>履歴</a></div>"#,
+        status = util::escape(status),
+        msg = util::escape(message)
+    );
+    layout("エラー — WebFossil", &inner)
+}

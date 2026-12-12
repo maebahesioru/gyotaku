@@ -1,0 +1,733 @@
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use webfossil::{routes, service, util};
+use tower::ServiceExt;
+
+async fn app() -> (axum::Router, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("webfossil-test-{}", util::new_id()));
+    let st = service::AppState::new(dir.clone(), "https://g.example".into(), None, true)
+        .await
+        .expect("state");
+    (routes::router(st), dir)
+}
+
+async fn send(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let res = app.clone().oneshot(req).await.expect("response");
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("body");
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder().uri(uri).body(Body::empty()).unwrap()
+}
+
+fn post_json(uri: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn health_and_hardening_headers() {
+    let (app, dir) = app().await;
+    let (status, headers, body) = send(&app, get("/healthz")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("ok"));
+    let robots = headers.get("x-robots-tag").unwrap().to_str().unwrap();
+    assert!(robots.contains("noindex"), "{robots}");
+    assert!(robots.contains("noarchive"));
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// ハンドラの panic は空応答ではなく 500 として返る（ブラウザに ERR_EMPTY_RESPONSE を出さない）。
+#[tokio::test]
+async fn a_panicking_handler_returns_500_instead_of_an_empty_response() {
+    async fn boom() -> StatusCode {
+        panic!("kaboom")
+    }
+    let app = axum::Router::new()
+        .route("/boom", axum::routing::get(boom))
+        .layer(axum::middleware::from_fn(routes::no_panic));
+    let (status, _headers, body) = send(&app, get("/boom")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("内部エラー"), "本文: {body}");
+}
+
+#[tokio::test]
+async fn agent_surface_is_served() {
+    let (app, dir) = app().await;
+    let (s, h, body) = send(&app, get("/llms.txt")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/plain"));
+    assert!(body.contains("https://g.example/llms-full.txt"), "{body}");
+
+    let (s, _, body) = send(&app, get("/openapi.json")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["openapi"], "3.1.0");
+
+    // A2A 1.0.0 は supportedInterfaces に URL を持つ（トップレベル url は廃止）
+    let (s, _, body) = send(&app, get("/.well-known/agent-card.json")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["supportedInterfaces"][0]["url"], "https://g.example/a2a");
+    assert_eq!(v["supportedInterfaces"][0]["protocolBinding"], "JSONRPC");
+    assert_eq!(v["capabilities"]["streaming"], false);
+    assert!(v["url"].is_null(), "旧 url キーは載せない: {v}");
+
+    let (s, h, _) = send(&app, get("/.well-known/api-catalog")).await;
+    assert_eq!(s, StatusCode::OK);
+    let ct = h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+    assert!(ct.starts_with("application/linkset+json"), "{ct}");
+    assert!(ct.contains("rfc9727"), "{ct}");
+
+    let (s, _, body) = send(&app, get("/.well-known/security.txt")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Expires: "));
+
+    let (s, _, body) = send(&app, get("/robots.txt")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Disallow: /a/"));
+
+    // auth.md の agent_auth は参照実装（WorkOS auth.md）の必須キーを一通り持つ
+    let (s, _, body) = send(&app, get("/auth.md")).await;
+    assert_eq!(s, StatusCode::OK);
+    for key in [
+        "\"skill\"",
+        "\"identity_endpoint\"",
+        "\"claim_endpoint\"",
+        "\"events_endpoint\"",
+        "\"identity_types_supported\"",
+        "\"assertion_types_supported\"",
+    ] {
+        assert!(body.contains(key), "agent_auth に {key} がない: {body}");
+    }
+    assert!(body.contains("https://g.example/.well-known/agent-skills/webfossil-archive/SKILL.md"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn discovery_surface_follows_2026_specs() {
+    let (app, dir) = app().await;
+
+    // MCP サーバーカード: 新版の置き場・媒体型・CORS・ETag
+    let (s, h, body) = send(&app, get("/mcp/server-card")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.get(header::CONTENT_TYPE).unwrap(),
+        "application/mcp-server-card+json"
+    );
+    assert_eq!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    assert!(h.get(header::ETAG).is_some());
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["$schema"].as_str().unwrap().contains("server-card.schema.json"));
+    assert_eq!(v["name"], "example.g/webfossil");
+    assert_eq!(v["version"], "1.0.0");
+    assert!(v["description"].as_str().unwrap().chars().count() <= 100);
+    assert_eq!(v["remotes"][0]["type"], "streamable-http");
+    assert_eq!(v["remotes"][0]["url"], "https://g.example/mcp");
+
+    // 旧 .well-known は 308 で新パスへ
+    let (s, h, _) = send(&app, get("/.well-known/mcp/server-card.json")).await;
+    assert_eq!(s, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(h.get(header::LOCATION).unwrap(), "/mcp/server-card");
+
+    // ai-catalog は specVersion + entries
+    let (s, h, body) = send(&app, get("/.well-known/ai-catalog.json")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "application/ai-catalog+json");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["specVersion"], "1.0");
+    assert_eq!(v["entries"][0]["type"], "application/mcp-server-card+json");
+    assert_eq!(v["entries"][0]["url"], "https://g.example/mcp/server-card");
+
+    // agent-skills 0.2.0 の必須キー
+    let (s, _, body) = send(&app, get("/.well-known/agent-skills/index.json")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["$schema"], "https://schemas.agentskills.io/discovery/0.2.0/schema.json");
+    assert_eq!(v["skills"][0]["type"], "skill-md");
+    let digest = v["skills"][0]["digest"].as_str().unwrap();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    assert_eq!(digest.len(), "sha256:".len() + 64);
+
+    // 新パスの SKILL.md が引ける
+    let (s, _, body) = send(&app, get("/.well-known/agent-skills/webfossil-archive/SKILL.md")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("webfossil-archive"), "{body}");
+
+    // sitemap / contact / security-policy が実在する
+    let (s, h, body) = send(&app, get("/sitemap.xml")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/xml"));
+    assert!(body.contains("<loc>https://g.example/llms.txt</loc>"), "{body}");
+    let (s, _, body) = send(&app, get("/contact.txt")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("https://g.example/security-policy.txt"), "{body}");
+    let (s, _, _) = send(&app, get("/security-policy.txt")).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // エージェント面は noindex を外し、本文は維持
+    let (_, h, _) = send(&app, get("/llms.txt")).await;
+    assert!(h.get("x-robots-tag").is_none(), "llms.txt に noindex が残っている");
+    let (_, h, _) = send(&app, get("/mcp/server-card")).await;
+    assert!(h.get("x-robots-tag").is_none());
+    let (_, h, _) = send(&app, get("/healthz")).await;
+    assert!(h.get("x-robots-tag").is_some());
+
+    // robots はエージェント面を許可し、検索にも出してよいと宣言する
+    let (_, _, body) = send(&app, get("/robots.txt")).await;
+    assert!(body.contains("Allow: /llms.txt"), "{body}");
+    assert!(body.contains("search=yes"), "{body}");
+    assert!(body.contains("Sitemap: https://g.example/sitemap.xml"), "{body}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn mcp_lifecycle() {
+    let (app, dir) = app().await;
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let (s, _, body) = send(&app, post_json("/mcp", init)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["jsonrpc"], "2.0");
+    assert_eq!(v["id"], 1);
+    assert!(v["result"]["protocolVersion"].is_string());
+    assert_eq!(v["result"]["serverInfo"]["name"], "webfossil");
+
+    let (s, _, body) = send(
+        &app,
+        post_json("/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4, "{tools:?}");
+    for t in tools {
+        assert!(t["inputSchema"]["type"] == "object", "missing inputSchema: {t}");
+        assert!(t["description"].is_string());
+    }
+
+    // 通知（id なし）は 202 で本文なし
+    let (s, _, body) = send(
+        &app,
+        post_json("/mcp", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert!(body.is_empty());
+
+    // 未知の method は -32601
+    let (s, _, body) = send(
+        &app,
+        post_json("/mcp", r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32601);
+
+    // server/discover（2026-07-28 は MUST）
+    let (s, _, body) = send(
+        &app,
+        post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":4,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["resultType"], "complete");
+    assert_eq!(v["result"]["supportedVersions"][0], "2026-07-28");
+    assert_eq!(
+        v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "webfossil"
+    );
+
+    // _meta で 2026-07-28 を要求すると initialize も新リビジョンを返す
+    let (_, _, body) = send(
+        &app,
+        post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"clientInfo":{"name":"t","version":"1"}}}"#,
+        ),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["protocolVersion"], "2026-07-28");
+
+    // Origin が Host と食い違う要求は 403（DNS rebinding 対策）
+    let evil = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::HOST, "g.example")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#))
+        .unwrap();
+    let (s, _, _) = send(&app, evil).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // GET /mcp は 405 + Allow
+    let (s, h, _) = send(&app, get("/mcp")).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(h.get(header::ALLOW).unwrap(), "POST");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a2a_and_not_found_paths() {
+    let (app, dir) = app().await;
+    let msg = r#"{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"kind":"message","messageId":"m1","role":"user","parts":[{"kind":"text","text":"使い方を教えて"}]}}}"#;
+    let (s, _, body) = send(&app, post_json("/a2a", msg)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"]["kind"], "message");
+    assert_eq!(v["result"]["role"], "agent");
+    assert!(v["result"]["parts"][0]["text"].as_str().unwrap().len() > 10);
+
+    let (s, _, _) = send(&app, get("/a/doesnotexist")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = send(&app, get("/api/v1/archives/doesnotexist")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // 空トークンは id の存在より先に弾く（存在推測をさせないため一律 403）
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/archives/doesnotexist")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, body) = send(&app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(body.contains("invalid_token"), "{body}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn protocol_errors_are_not_tool_errors() {
+    let (app, dir) = app().await;
+
+    // 必須引数の欠落は JSON-RPC の Invalid params（ツール実行結果の isError ではない）
+    let (s, _, body) = send(
+        &app,
+        post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_archive","arguments":{}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32602, "{body}");
+    assert!(v.get("result").is_none(), "{body}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("id"), "{body}");
+
+    // arguments がオブジェクトでない場合も同じ
+    let (_, _, body) = send(
+        &app,
+        post_json(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_archive","arguments":[]}}"#,
+        ),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32602, "{body}");
+
+    // 未知の MCP-Protocol-Version は 400
+    let bad = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("mcp-protocol-version", "1999-01-01")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#))
+        .unwrap();
+    let (s, _, body) = send(&app, bad).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body.contains("1999-01-01"), "{body}");
+
+    // 既知の版なら通る
+    let ok = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("mcp-protocol-version", "2026-07-28")
+        .body(Body::from(r#"{"jsonrpc":"2.0","id":13,"method":"ping"}"#))
+        .unwrap();
+    let (s, _, _) = send(&app, ok).await;
+    assert_eq!(s, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a2a_rejects_stream_and_invalid_params() {
+    let (app, dir) = app().await;
+
+    // streaming:false を宣言しているので message/stream は -32601
+    let stream = r#"{"jsonrpc":"2.0","id":20,"method":"message/stream","params":{"message":{"kind":"message","messageId":"m1","role":"user","parts":[{"kind":"text","text":"hi"}]}}}"#;
+    let (s, _, body) = send(&app, post_json("/a2a", stream)).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32601, "{body}");
+    assert!(v.get("result").is_none(), "{body}");
+
+    // parts 欠落は -32602（成功 Message を返さない）
+    let missing = r#"{"jsonrpc":"2.0","id":21,"method":"message/send","params":{"message":{"kind":"message","messageId":"m2","role":"user"}}}"#;
+    let (_, _, body) = send(&app, post_json("/a2a", missing)).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32602, "{body}");
+
+    // parts 空も同じ
+    let empty = r#"{"jsonrpc":"2.0","id":22,"method":"message/send","params":{"message":{"kind":"message","messageId":"m3","role":"user","parts":[]}}}"#;
+    let (_, _, body) = send(&app, post_json("/a2a", empty)).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32602, "{body}");
+
+    // 存在しない id の問い合わせは成功 Message にせず -32001
+    let unknown = r#"{"jsonrpc":"2.0","id":23,"method":"message/send","params":{"message":{"kind":"message","messageId":"m4","role":"user","parts":[{"kind":"text","text":"id: aaaaaaaaaaaaaaaaaaaaa1"}]}}}"#;
+    let (_, _, body) = send(&app, post_json("/a2a", unknown)).await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], -32001, "{body}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn link_headers_point_at_the_agent_surface() {
+    let (app, dir) = app().await;
+    for uri in ["/", "/api/v1/archives"] {
+        let (s, h, _) = send(&app, get(uri)).await;
+        assert!(s.is_success(), "{uri}: {s}");
+        let link = h.get(header::LINK).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(link.contains("https://g.example/llms.txt"), "{uri}: {link}");
+        assert!(link.contains("rel=\"service-desc\""), "{uri}: {link}");
+        assert!(link.contains("rel=\"api-catalog\""), "{uri}: {link}");
+    }
+    let _ = format!("{dir:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- 検索と履歴（DB へ直接2件入れて、一覧・検索・ページの見え方を確かめる）----
+
+const APPLE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaa";
+const ORANGE_ID: &str = "bbbbbbbbbbbbbbbbbbbbbb";
+
+fn meta(id: &str, title: &str, url: &str, created_at: i64) -> webfossil::db::ArchiveMeta {
+    webfossil::db::ArchiveMeta {
+        id: id.to_string(),
+        url: url.to_string(),
+        final_url: url.to_string(),
+        title: title.to_string(),
+        description: String::new(),
+        host: "ex.example".to_string(),
+        mode: "snapshot".to_string(),
+        status: 200,
+        content_type: "text/html; charset=utf-8".to_string(),
+        size: 1234,
+        created_at,
+        fetch_ms: 12,
+        resource_count: 0,
+        resource_bytes: 0,
+        lang: "ja".to_string(),
+    }
+}
+
+/// 取得を伴わずに2件だけ入れた状態を作る（created_at は新しい方が ORANGE）。
+async fn seeded() -> (
+    axum::Router,
+    std::sync::Arc<service::AppState>,
+    std::path::PathBuf,
+) {
+    let dir = std::env::temp_dir().join(format!("webfossil-test-{}", util::new_id()));
+    let st = service::AppState::new(dir.clone(), "https://g.example".into(), None, true)
+        .await
+        .expect("state");
+    let app = routes::router(st.clone());
+    let dh = "0".repeat(64);
+    st.db
+        .insert_archive(
+            &meta(
+                APPLE_ID,
+                "りんごの収穫",
+                "https://ex.example/apple",
+                100,
+            ),
+            &dh,
+            &[],
+            "青森の畑でりんごを収穫した記録。",
+        )
+        .await
+        .expect("seed apple");
+    st.db
+        .insert_archive(
+            &meta(
+                ORANGE_ID,
+                "みかんの話",
+                "https://ex.example/orange",
+                200,
+            ),
+            &dh,
+            &[],
+            "愛媛のみかんは甘い。",
+        )
+        .await
+        .expect("seed orange");
+    (app, st, dir)
+}
+
+fn json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not json: {e}: {body}"))
+}
+
+#[tokio::test]
+async fn archives_api_lists_newest_first_with_paging() {
+    let (app, _st, dir) = seeded().await;
+
+    let (s, _, body) = send(&app, get("/api/v1/archives")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = json(&body);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["limit"], 20);
+    assert_eq!(v["offset"], 0);
+    // created_at の降順（新しいみかんが先頭）
+    assert_eq!(v["archives"][0]["id"], ORANGE_ID);
+    assert_eq!(v["archives"][0]["created_at_unix"], 200);
+    assert_eq!(v["archives"][1]["id"], APPLE_ID);
+    assert_eq!(
+        v["archives"][0]["archive_url"],
+        format!("https://g.example/a/{ORANGE_ID}")
+    );
+
+    // limit/offset
+    let (_, _, body) = send(&app, get("/api/v1/archives?limit=1&offset=1")).await;
+    let v = json(&body);
+    assert_eq!(v["limit"], 1);
+    assert_eq!(v["offset"], 1);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["archives"][0]["id"], APPLE_ID);
+
+    // limit は 1..=100 に丸める
+    let (_, _, body) = send(&app, get("/api/v1/archives?limit=999&offset=999999999")).await;
+    let v = json(&body);
+    assert_eq!(v["limit"], 100);
+    assert_eq!(v["offset"], 1_000_000);
+
+    // 範囲外は空（total は母数として残る）
+    let (_, _, body) = send(&app, get("/api/v1/archives?offset=50")).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 0);
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["archives"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn search_api_fts_for_bodies_and_like_for_short_queries() {
+    let (app, _st, dir) = seeded().await;
+
+    // 3文字以上は FTS（trigram）で本文も引く
+    let q = util::urlencode("青森の畑");
+    let (s, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = json(&body);
+    assert_eq!(v["query"], "青森の畑");
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["results"][0]["id"], APPLE_ID);
+    let snippet = v["results"][0]["snippet"].as_str().expect("snippet");
+    assert!(snippet.contains("<<") && snippet.contains(">>"), "{snippet}");
+
+    // url 列も FTS の対象
+    let (_, _, body) = send(&app, get("/api/v1/search?q=apple")).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["results"][0]["id"], APPLE_ID);
+
+    // 2文字は LIKE に落ち、対象は title/url/final_url だけ → 本文だけの一致は0件
+    let q = util::urlencode("畑で");
+    let (_, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 0, "{v}");
+
+    // 2文字でも title 一致なら拾う
+    let q = util::urlencode("収穫");
+    let (_, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 1);
+    assert_eq!(v["results"][0]["id"], APPLE_ID);
+    assert_eq!(v["results"][0]["title"], "りんごの収穫");
+
+    // 3文字以上で本文一致（タイトルには無い語）
+    let q = util::urlencode("甘い");
+    let (_, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 0, "2文字の語は LIKE では本文を見ない: {v}");
+
+    // 空クエリ・空白のみは 0 件
+    let (_, _, body) = send(&app, get("/api/v1/search")).await;
+    let v = json(&body);
+    assert_eq!(v["query"], "");
+    assert_eq!(v["count"], 0);
+    let (_, _, body) = send(&app, get("/api/v1/search?q=%20%20")).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 0);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn search_ranks_title_matches_above_body_only_matches() {
+    let (app, st, dir) = seeded().await;
+    let dh = "0".repeat(64);
+    // タイトルだけに語を含む頁。本文は短い。
+    st.db
+        .insert_archive(
+            &meta(
+                "tttttttttttttttttttttt",
+                "りんごの値段",
+                "https://ex.example/price",
+                300,
+            ),
+            &dh,
+            &[],
+            "青果市場の週報。",
+        )
+        .await
+        .expect("seed title hit");
+    // 本文の末尾にだけ同じ語を含む頁。本文は長い。
+    st.db
+        .insert_archive(
+            &meta(
+                "uuuuuuuuuuuuuuuuuuuuuu",
+                "果物について",
+                "https://ex.example/fruit",
+                400,
+            ),
+            &dh,
+            &[],
+            "果物についての長い記録。産地の話、輸送の話、値付けの話、季節の話を順に並べる。\
+             春は気温の話、夏は水やりの話、秋は収穫の話、冬は保管の話になる。\
+             そうした説明を延々と続けたうえで、最後の段落でようやくりんごに触れる。",
+        )
+        .await
+        .expect("seed body-only hit");
+
+    let q = util::urlencode("りんご");
+    let (s, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = json(&body);
+    assert_eq!(v["count"], 3, "{v}");
+    let ids: Vec<&str> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap_or(""))
+        .collect();
+    let title_pos = ids.iter().position(|id| *id == "tttttttttttttttttttttt").expect("title hit present");
+    let body_pos = ids.iter().position(|id| *id == "uuuuuuuuuuuuuuuuuuuuuu").expect("body hit present");
+    assert!(
+        title_pos < body_pos,
+        "タイトル一致が本文だけの一致より先に来るべき: {ids:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn history_and_search_pages_render() {
+    let (app, _st, dir) = seeded().await;
+
+    let (s, h, body) = send(&app, get("/")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<p class='g-count'>全 2 件</p>"), "{body}");
+    assert!(body.contains("りんごの収穫") && body.contains("みかんの話"));
+    assert!(body.contains(&format!("/a/{ORANGE_ID}")));
+    let csp = h
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("csp")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'none'"), "{csp}");
+
+    // 履歴: limit=1 で新しい方だけ＋「次へ」
+    let (s, _, body) = send(&app, get("/recent?limit=1")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<h2>魚拓の履歴</h2>"), "{body}");
+    assert!(body.contains("みかんの話"));
+    assert!(!body.contains("りんごの収穫"));
+    assert!(body.contains("1 / 2 ページ"), "{body}");
+    assert!(body.contains("次へ"));
+
+    // 2ページ目は古い方＋「前へ」
+    let (_, _, body) = send(&app, get("/recent?limit=1&offset=1")).await;
+    assert!(body.contains("りんごの収穫"));
+    assert!(body.contains("2 / 2 ページ"));
+    assert!(body.contains("前へ"));
+
+    // 検索ページ（3文字以上＝本文一致）
+    let q = util::urlencode("青森の畑");
+    let (s, _, body) = send(&app, get(&format!("/search?q={q}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<h2>検索結果</h2>"), "{body}");
+    assert!(body.contains("「青森の畑」の一致"));
+    assert!(body.contains("りんごの収穫"));
+
+    // 空クエリは案内文
+    let (_, _, body) = send(&app, get("/search")).await;
+    assert!(body.contains("検索語を入力してください。"));
+
+    // 検索語はエスケープされる（CSP の script-src 'none' と二重に守る）
+    let evil = util::urlencode("<script>alert(1)</script>");
+    let (_, _, body) = send(&app, get(&format!("/search?q={evil}"))).await;
+    assert!(!body.contains("<script>alert(1)</script>"), "{body}");
+    assert!(body.contains("&lt;script&gt;"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[tokio::test]
+async fn archive_html_is_never_cached_by_the_browser() {
+    let (app, st, dir) = seeded().await;
+    // 実ファイルが無いと空ページになり、ビューアの注入も起きない。
+    // 配信時の見た目（ビューア script・履歴帯）は保存物と違うので、写しを残させない。
+    let path = st.page_path(APPLE_ID, "html");
+    std::fs::create_dir_all(path.parent().expect("pages dir")).expect("mkdir");
+    std::fs::write(
+        &path,
+        "<!doctype html><html lang=\"ja\"><head><title>りんご</title></head><body><main class=\"g-content\"><p>りんご</p></main></body></html>",
+    )
+    .expect("write page");
+
+    let (s, h, body) = send(&app, get(&format!("/a/{APPLE_ID}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.get(header::CACHE_CONTROL).expect("cache-control"), "no-store");
+    assert!(body.contains("data-gy-viewer-script"), "{body}");
+    let csp = h
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("csp")
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'nonce-"), "{csp}");
+    assert!(!csp.contains("script-src 'none'"), "{csp}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+

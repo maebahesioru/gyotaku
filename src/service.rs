@@ -1,0 +1,2088 @@
+use crate::cdp;
+use crate::db::{ArchiveMeta, Db, DeleteOutcome, NewResource, ResourceInfo};
+use crate::ledger;
+use kuchiki::NodeData;
+use crate::fetch::{self, Fetched, HttpClient};
+use crate::media;
+use crate::render;
+use crate::sanitize::{self, ResourceKind};
+use crate::templates;
+use crate::util;
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use dashmap::DashMap;
+use futures::StreamExt;
+use reqwest::Url;
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const CACHE_TTL: Duration = Duration::from_secs(300);
+pub const CACHE_MAX: usize = 256;
+/// 魚拓作成時に素材を取りに行く同時接続数の既定値。
+/// 上流への負荷を抑えたい運用では WEBFOSSIL_RESOURCE_CONCURRENCY で 1..=32 に調整できる。
+pub const RESOURCE_CONCURRENCY: usize = 8;
+/// 1ページで CSS の中から掘る素材（url()/@import）の枚数の上限。
+/// CSS 内の url() は背景画像・アイコン・Web フォントで、数が多くなりやすい。
+/// 32 だとアイコン列やサムネイル用の背景がまとめて欠けて見た目が崩れたので広げた。
+const MAX_CSS_RESOURCES: usize = 256;
+/// CSS の中の CSS（@import など）をたどる深さ。1 = HTML から直接読んだ CSS まで。
+const MAX_CSS_DEPTH: usize = 2;
+/// 描画の裏で先に取っておく素材の本数とバイト数。
+/// 描画後の一覧と突き合わせて一致した分を使い回すための下ごしらえ。
+const PREFETCH_RESOURCES: usize = 128;
+const PREFETCH_BYTES: usize = 24 * 1024 * 1024;
+/// 魚拓本文を閉じ込めるセレクタ。インライン style も外部 CSS もこの配下に限定する。
+pub const GY_PAGE_SCOPE: &str = ".g-page";
+
+/// ボランティアの拡張が送ってきた cookie（素材取得のその場限り。保存も出力もしない）。
+#[derive(Deserialize)]
+pub struct UpCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+}
+
+/// 保存 HTML の「外枠（ヘッダー・注記）」と「本文」の境界。
+/// 外枠を後から作り直すときも、本文はこの位置から後ろをそのまま使う。
+const PAGE_MARK: &str = "<main class=\"g-content\">";
+
+fn resource_concurrency() -> usize {
+    std::env::var("WEBFOSSIL_RESOURCE_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
+        .unwrap_or(RESOURCE_CONCURRENCY)
+}
+
+#[derive(Clone)]
+pub struct PageData {
+    pub meta: ArchiveMeta,
+    pub html: String,
+    pub md: String,
+    pub text: String,
+}
+
+pub struct AppState {
+    pub db: Db,
+    pub http: HttpClient,
+    pub data: PathBuf,
+    pub base: String,
+    /// yt-dlp に渡す proxy（指定が無ければ None）。
+    pub proxy: Option<String>,
+    pub cache: DashMap<String, (Instant, Arc<PageData>)>,
+}
+
+impl AppState {
+    pub async fn new(data: PathBuf, base: String, proxy: Option<String>, allow_private: bool) -> Result<Arc<Self>> {
+        tokio::fs::create_dir_all(data.join("pages")).await?;
+        tokio::fs::create_dir_all(data.join("blobs")).await?;
+        let db = Db::new(data.join("webfossil.sqlite3"));
+        db.init().await?;
+        let state = Arc::new(Self {
+            db,
+            http: HttpClient::new(proxy.clone(), allow_private),
+            data,
+            base,
+            proxy,
+            cache: DashMap::new(),
+        });
+        backfill_index(&state).await;
+        refresh_stored_chrome(&state).await;
+        Ok(state)
+    }
+
+    pub fn blob_path(&self, hash: &str) -> PathBuf {
+        let a = hash.get(0..2).unwrap_or("00");
+        let b = hash.get(2..4).unwrap_or("00");
+        self.data.join("blobs").join(a).join(b).join(hash)
+    }
+
+    pub fn page_path(&self, id: &str, ext: &str) -> PathBuf {
+        self.data.join("pages").join(format!("{id}.{ext}"))
+    }
+}
+
+/// 既存 DB で検索索引が未投入の魚拓に本文索引を付ける。失敗しても起動は続ける。
+async fn backfill_index(state: &Arc<AppState>) {
+    let ids = match state.db.ids_without_fts(10_000).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("[webfossil] 索引バックフィルの対象取得に失敗: {e}");
+            return;
+        }
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let mut done = 0usize;
+    for id in ids {
+        let stored = match state.db.get_archive(&id).await {
+            Ok(Some(s)) => s,
+            _ => continue,
+        };
+        let body = tokio::fs::read_to_string(state.page_path(&id, "txt"))
+            .await
+            .unwrap_or_default();
+        let meta = &stored.meta;
+        if state
+            .db
+            .index_archive(&id, &meta.url, &meta.title, &meta.description, &body)
+            .await
+            .is_ok()
+        {
+            done += 1;
+        }
+    }
+    eprintln!("[webfossil] 検索索引を構築しました: {done} 件");
+}
+
+/// 画面の外枠の版。外枠の構成や文言を変えたら上げる（次回起動で保存済みの頁に反映）。
+/// 3: 古い保存物に残る prefers-color-scheme 依存の CSS を掃除する。
+const CHROME_VERSION: i64 = 3;
+
+/// 保存済みの魚拓 HTML の外枠を現行版に作り直す。配信時にも同じ補正をするが、
+/// 保存物そのものを揃えておくと data ディレクトリをそのまま持ち出しても表示が崩れない。
+/// CHROME_VERSION で一度だけ走り、書き込みに失敗した頁があれば版を進めず次回に再試行する。
+async fn refresh_stored_chrome(state: &Arc<AppState>) {
+    let version = match state.db.user_version().await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[webfossil] 外枠の版を読めませんでした: {e}");
+            return;
+        }
+    };
+    if version >= CHROME_VERSION {
+        return;
+    }
+    let metas = match state.db.all_meta().await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[webfossil] 外枠を更新する対象を取れませんでした: {e}");
+            return;
+        }
+    };
+    let mut done = 0usize;
+    let mut resealed = 0usize;
+    let mut failed = 0usize;
+    for meta in &metas {
+        let path = state.page_path(&meta.id, "html");
+        let Ok(html) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        // 外枠の差し替えが無くても、古いダーク用 CSS が残っていれば掃除する。
+        let scrubbed = scrub_stored_color_scheme(&html);
+        let updated = match refresh_page_chrome(&html, meta, &state.base) {
+            Some(fixed) => Some(match scrub_stored_color_scheme(&fixed) {
+                Some(clean) => clean,
+                None => fixed,
+            }),
+            None => scrubbed,
+        };
+        let Some(updated) = updated else {
+            continue;
+        };
+        match tokio::fs::write(&path, updated).await {
+            Ok(()) => {
+                done += 1;
+                // 保存物を書き換えたら台帳にも追記して、検算が「改竄」と見分けられるようにする。
+                match ledger::reseal(&state.data, meta) {
+                    Ok(Some(_)) => resealed += 1,
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[webfossil] 台帳に追記できませんでした（{}）: {e}", meta.id),
+                }
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    if failed > 0 {
+        eprintln!(
+            "[webfossil] 画面の外枠を更新: {done} 件（{resealed} 件を台帳へ追記・{failed} 件は書き込めず次回再試行）"
+        );
+        return;
+    }
+    match state.db.set_user_version(CHROME_VERSION).await {
+        Ok(()) => eprintln!("[webfossil] 画面の外枠を更新しました: {done} 件（{resealed} 件を台帳へ追記）"),
+        Err(e) => eprintln!("[webfossil] 外枠の版を記録できませんでした: {e}"),
+    }
+}
+
+pub struct ArchiveOutcome {
+    pub meta: ArchiveMeta,
+    pub token: String,
+}
+
+pub fn normalize_input(raw: &str) -> Result<Url> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("URLが空です");
+    }
+    if raw.len() > 4096 {
+        bail!("URLが長すぎます");
+    }
+    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else if raw.contains("://") {
+        bail!("http または https のみ対応しています");
+    } else {
+        format!("https://{raw}")
+    };
+    let url = Url::parse(&with_scheme).map_err(|_| anyhow!("URLの形式が不正です"))?;
+    fetch::validate_url(&url)?;
+    Ok(url)
+}
+
+/// ボランティアの拡張が自分のログイン済みブラウザで描いた頁を受け取り、魚拓にする。
+/// cookie は素材取得のその場限りで使い、保存も出力もしない（値はログにも出さない）。
+pub async fn create_from_upload(
+    state: &Arc<AppState>,
+    raw_url: &str,
+    html: String,
+    cookies: Vec<UpCookie>,
+) -> Result<ArchiveOutcome> {
+    let url = normalize_input(raw_url)?;
+    if html.trim().is_empty() {
+        bail!("拡張から HTML が届いていません");
+    }
+    eprintln!("[webfossil] 拡張から受け取った頁を取り込みます: {url}（cookie {} 本）", cookies.len());
+    let pairs: Vec<fetch::CookiePair> = cookies
+        .into_iter()
+        .map(|c| fetch::CookiePair {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+        })
+        .collect();
+    let body_len = html.len() as u64;
+    finish_capture(
+        state,
+        &url,
+        html,
+        url.clone(),
+        200,
+        "text/html".to_string(),
+        body_len,
+        false,
+        HashMap::new(),
+        String::new(),
+        if pairs.is_empty() { None } else { Some(pairs) },
+        "snapshot".to_string(),
+        Instant::now(),
+        0,
+        0,
+    )
+    .await
+}
+
+pub async fn create_archive(state: &Arc<AppState>, raw_url: &str, mode: &str) -> Result<ArchiveOutcome> {
+    // 速さ優先（mode=quick）は保存の形は snapshot と同じで、描き方だけを詰める。
+    let quick = mode == "quick";
+    let mode = if mode == "text" { "text" } else { "snapshot" };
+    let url = normalize_input(raw_url)?;
+    let started = Instant::now();
+
+    // Chrome の起動と接続は素の HTML の取得と独立なので、取得の裏で始めておく。
+    // 描画が要らない頁では Drop が Chrome を畳む（頁は開かないので二度読みしない）。
+    // 前回描いたホストなら、頁の読み込みまで取得の裏で始める（cdp::note_render_host）。
+    let pre = if render::mode_label() == "off" {
+        None
+    } else {
+        cdp::prefetch(url.as_str())
+    };
+    let t_html = Instant::now();
+    // 素の HTTP クライアント（reqwest + rustls）は TLS の握手の見た目がブラウザと違うため、
+    // 一部のサイトに自動アクセスと判定されて拒否される。実測: Google マップは curl も
+    // ヘッドレス Chrome も 200 なのに、UA を Chrome に揃え、sec-ch-ua / sec-fetch-* を足し、
+    // HTTP/1.1 に落としても 403（1103 バイトの拒否頁）だった。
+    // その場合は中身が空のままブラウザに取りに行かせ、描画後の DOM を本文にする。
+    // 描けない構成（描画 off・Chrome 不在）や描画失敗なら、元の拒否をそのまま返す。
+    let mut refusal: Option<anyhow::Error> = None;
+    let fetched = match state.http.get(&url, fetch::MAX_HTML).await {
+        Ok(f) => f,
+        Err(e) => {
+            let refused = matches!(
+                e.downcast_ref::<fetch::Refused>().map(|r| r.status),
+                Some(401 | 403 | 429)
+            );
+            if refused && render::mode_label() != "off" {
+                eprintln!("[webfossil] 素の取得が拒否されたのでブラウザで取り直します: {url}");
+                refusal = Some(e);
+                Fetched {
+                    final_url: url.clone(),
+                    status: 200,
+                    content_type: "text/html".to_string(),
+                    body: Bytes::new(),
+                }
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    // 手元に HTML が無い状態で先へ進んだかどうか（保存する大きさの数え方が変わる）。
+    let via_browser = refusal.is_some();
+    let ms_html = t_html.elapsed().as_millis() as u64;
+    let t_render = Instant::now();
+    let ctype = fetched.content_type.to_ascii_lowercase();
+    let looks_html = ctype.contains("html") || ctype.starts_with("text/plain") || ctype.is_empty();
+    if !looks_html {
+        bail!("HTMLページのみアーカイブできます（Content-Type: {}）", fetched.content_type);
+    }
+    let source = util::decode_body(&fetched.body, &fetched.content_type);
+
+    // 素の HTML にも素材の URL は書かれている（動画の実体 mp4 など）。
+    // 描画は数秒かかるので、その裏で拾える分だけ先に取り、あとで本体の波と突き合わせて使い回す。
+    // 描画が要らない頁でも同じ一覧を取りに行くだけで、順番が早まる以外の損はない。
+    // ブラウザに取り直させる時は手元の HTML が空なので、載っている素材の先取りは成立しない。
+    let res_prefetch = if mode == "snapshot" && render::mode_label() != "off" && !via_browser {
+        let st = state.clone();
+        let html = source.clone();
+        let base = fetched.final_url.clone();
+        Some(tokio::spawn(async move {
+            prefetch_resources(st, html, base).await
+        }))
+    } else {
+        None
+    };
+
+    // JS で組み上がるページは、素の HTML を保存しても中身が空の殻になる。
+    // そう判定できた時だけヘッドレス Chrome で描画し、描画後の DOM を本文として使う。
+    // 素の HTML は捨てず、動画の実体 URL などの手掛かり（media_hint）として残す。
+    let rendered_dom = cdp::with_fast(quick, render_document(&url, &source, quick, pre)).await;
+    let parse_source: &str = rendered_dom.as_deref().unwrap_or(&source);
+    let media_hint: &str = match &rendered_dom {
+        Some(_) => source.as_str(),
+        None => "",
+    };
+    // ブラウザでも描けなかったなら、素の取得が拒否されたという事実をそのまま返す
+    // （中身が空の魚拓を成功として保存しない）。
+    if rendered_dom.is_none() {
+        if let Some(err) = refusal.take() {
+            return Err(err);
+        }
+    }
+
+    let ms_draw = t_render.elapsed().as_millis() as u64;
+    finish_capture(
+        state,
+        &url,
+        parse_source.to_string(),
+        fetched.final_url.clone(),
+        fetched.status,
+        fetched.content_type.clone(),
+        fetched.body.len() as u64,
+        via_browser,
+        match res_prefetch {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => HashMap::new(),
+        },
+        media_hint.to_string(),
+        None,
+        mode.to_string(),
+        started,
+        ms_html,
+        ms_draw,
+    )
+    .await
+}
+
+/// 取得済みの HTML から魚拓を仕上げる共通部分（通常取得とボランティア拡張の受け取りで共用）。
+/// cookies は素材取得のその場限りで使い、保存もログ出力もしない。
+#[allow(clippy::too_many_arguments)]
+async fn finish_capture(
+    state: &Arc<AppState>,
+    url: &Url,
+    source: String,
+    final_url: Url,
+    status: u16,
+    content_type: String,
+    body_len: u64,
+    via_browser: bool,
+    prefetched: HashMap<String, fetch::Fetched>,
+    media_hint: String,
+    cookies: Option<Vec<fetch::CookiePair>>,
+    mode: String,
+    started: Instant,
+    ms_html: u64,
+    ms_draw: u64,
+) -> Result<ArchiveOutcome> {
+    let parse_source: &str = &source;
+    let t_res = Instant::now();
+    let id = util::new_id();
+    let token = util::new_token();
+    let delete_hash = util::sha256_hex(token.as_bytes());
+
+    let mut resources: Vec<NewResource> = Vec::new();
+    let mut sink = ResourceSink::default();
+
+    if mode == "snapshot" {
+        // doc を持たない棚卸し専用パス（NodeRef は !Send なので await を跨げない）
+        let requests = sanitize::collect_resources_hinted(parse_source, &final_url, &media_hint)?;
+        // 素材は互いに独立なので並列に取る（逐次だと素材数×RTT がそのまま作成遅延になる）。
+        // 上流への負荷とメモリを抑えるため同時接続は RESOURCE_CONCURRENCY 本まで。
+        // 取得順は種類優先。CSS が1本でも欠けるとレイアウトが丸ごと崩れる一方、
+        // 画像が欠けても文書としては読める。素材の棚卸しは URL の辞書順（BTreeMap）で
+        // 出てくるので、そのまま先頭から予算を切ると画像に CSS を食われる
+        // （MediaWiki の load.php 型で実際に崩れた）。
+        let mut queue = requests;
+        queue.sort_by_key(|r| resource_rank(r.kind));
+        let pending: Vec<_> = queue.into_iter().take(fetch::MAX_RESOURCES).enumerate().collect();
+        // 描画の裏で先に取った分は、URL が一致すればそのまま使う（取り直さない）
+        let reused = prefetched.len();
+        let mut prefetched = prefetched;
+        let t_wave = Instant::now();
+        let done = fetch_all_cached(state, pending, &mut prefetched, cookies.as_deref()).await;
+        let ms_wave = t_wave.elapsed().as_millis() as u64;
+        // CSS は中の url()/@import も素材なので後段で処理する（深さ2まで）
+        let mut css_jobs: Vec<(Url, Vec<u8>, String)> = Vec::new();
+        for (_, req, fetched_res) in done {
+            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
+                break;
+            }
+            let Ok(f) = fetched_res else {
+                continue;
+            };
+            let mime = resource_mime(&f.content_type, req.kind, &req.url);
+            if req.kind == ResourceKind::Style && mime.starts_with("text/css") {
+                css_jobs.push((req.url.clone(), f.body.to_vec(), mime));
+                continue;
+            }
+            let _ = sink.store(state, &req.url, &f.body, &mime).await;
+        }
+        let ms_store = t_wave.elapsed().as_millis() as u64 - ms_wave;
+        let css_jobs: Vec<_> = css_jobs.into_iter().take(MAX_CSS_RESOURCES).collect();
+        let css_count = css_jobs.len();
+        let mut css_budget = MAX_CSS_RESOURCES;
+        let t_css = Instant::now();
+        for (url, body, mime) in css_jobs {
+            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
+                break;
+            }
+            let _ = store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref()).await;
+        }
+        let ms_css = t_css.elapsed().as_millis() as u64;
+        eprintln!(
+            "[webfossil] 素材の内訳 先取り {reused} 本 / 取得 {ms_wave}ms / 保存 {ms_store}ms / CSS の入れ子 {ms_css}ms（{css_count} 本）"
+        );
+    }
+
+    // 描画後の DOM に動画の実体 URL が残らないページ（YouTube の SABR 配信など）は、
+    // 動画ページだと分かった時だけ yt-dlp に 1 回頼んで mp4 を素材として保存する。
+    // 失敗しても魚拓は続ける（サムネイルだけの静止画になる）。サイト別の分岐はしない。
+    let mut media_seed: Option<String> = None;
+    if mode == "snapshot" && !media::mode_is_off() && media::page_has_media(parse_source) {
+        let already = sink
+            .by_hash
+            .values()
+            .any(|v| v.0.starts_with("video/") || v.0.starts_with("audio/"));
+        if !already || media::mode_label() == "always" {
+            if let Some(found) = media::extract(&final_url, state.proxy.as_deref()).await {
+                let seed = media::seed_url();
+                if sink.store(state, &seed, &found.bytes, &found.mime).await.is_some() {
+                    media_seed = Some(seed.to_string());
+                }
+            }
+        }
+    }
+
+    // 写し取った埋め込み枠が YouTube なら、実動画も素材として保存して配信時に戻せるようにする。
+    // 保存 HTML は変えない。刻印先は整形前の parse_source の写しだけ。
+    // 失敗しても魚拓は続ける（静止画のまま残る）。
+    let mut parse_source_owned: Option<String> = None;
+    if mode == "snapshot" && !media::mode_is_off() {
+        let ids = yt_ids_in(parse_source);
+        if !ids.is_empty() {
+            let mut owned = parse_source.to_string();
+            for id in &ids {
+                let Some(found) = media::fetch_youtube(id, state.proxy.as_deref()).await else {
+                    continue;
+                };
+                // 鍵 URL は本文書に出てこない形にし、差し替えで本文中のリンクを巻き込まない。
+                let Ok(key) = Url::parse(&format!("https://media.webfossil.invalid/yt/{id}.mp4")) else {
+                    continue;
+                };
+                let Some(hash) = sink.store(state, &key, &found.bytes, &found.mime).await else {
+                    continue;
+                };
+                let needle = format!("data-gy-ytid=\"{id}\"");
+                let repl = format!("data-gy-ytid=\"{id}\" data-gy-vsrc=\"/r/{hash}\"");
+                owned = owned.replace(&needle, &repl);
+                eprintln!("[webfossil] 埋め込み動画を素材として保存: {id} ({} バイト)", found.bytes.len());
+            }
+            parse_source_owned = Some(owned);
+        }
+    }
+
+    for (hash, (mime, size)) in &sink.by_hash {
+        resources.push(NewResource {
+            hash: hash.clone(),
+            mime: mime.clone(),
+            size: *size,
+        });
+    }
+
+    // 同期ブロック: doc を await なしで作り切り、ここで drop する
+    let ms_res = t_res.elapsed().as_millis() as u64;
+    let t_asset = Instant::now();
+    let rendered = render_archive(
+        parse_source_owned.as_deref().unwrap_or(parse_source),
+        &final_url,
+        &sink.saved,
+        mode == "snapshot",
+        &media_hint,
+        media_seed.as_deref(),
+    )?;
+    let body_html = rendered.body_html;
+    let body_classes = rendered.body_classes;
+    let theme_attrs = rendered.theme_attrs;
+    let root_style = rendered.root_style;
+    let text = rendered.text;
+    let md = rendered.markdown;
+    let created_at = util::now_ts();
+    let ms_asset = t_asset.elapsed().as_millis() as u64;
+    let fetch_ms = started.elapsed().as_millis() as u64;
+
+    let meta = ArchiveMeta {
+        id: id.clone(),
+        url: url.to_string(),
+        final_url: final_url.to_string(),
+        title: rendered.title.clone(),
+        description: rendered.description.clone(),
+        host: final_url
+            .host_str()
+            .unwrap_or_default()
+            .to_string(),
+        mode: mode.to_string(),
+        status,
+        content_type: content_type.clone(),
+        // ブラウザで取り直した頁は手元の HTML が空なので、描き上がった DOM の長さを大きさとする。
+        size: if via_browser {
+            parse_source.len() as u64
+        } else {
+            body_len
+        },
+        created_at,
+        fetch_ms,
+        resource_count: sink.by_hash.len(),
+        resource_bytes: sink.total,
+        lang: rendered.lang.clone(),
+    };
+
+    let page = render_page(
+        &meta,
+        &body_html,
+        &body_classes,
+        &theme_attrs,
+        &root_style,
+        &state.base,
+    );
+    let t_save = Instant::now();
+    // 3 本は互いに依存しないので同時に書く（1 本ずつ待つと書き込み 3 回分を直列に払う）。
+    let (w_html, w_md, w_txt) = tokio::join!(
+        tokio::fs::write(state.page_path(&id, "html"), page.as_bytes()),
+        tokio::fs::write(state.page_path(&id, "md"), md.as_bytes()),
+        tokio::fs::write(state.page_path(&id, "txt"), text.as_bytes()),
+    );
+    w_html?;
+    w_md?;
+    w_txt?;
+
+    state
+        .db
+        .insert_archive(&meta, &delete_hash, &resources, &text)
+        .await
+        .context("メタデータの保存に失敗しました")?;
+    // 固定性の台帳へ1行追記する。台帳が無い/書けないことで魚拓そのものを
+    // 失敗にはしない（保存は済んでいる）ので、警告だけ出して先へ進む。
+    if let Err(e) = ledger::append(&state.data, &meta, page.as_bytes()) {
+        eprintln!("[webfossil] 台帳に追記できませんでした: {e:#}");
+    }
+    let ms_write = t_save.elapsed().as_millis() as u64;
+    eprintln!(
+        "[webfossil] 保存の内訳 HTML取得 {ms_html}ms / 描画 {ms_draw}ms / 素材 {ms_res}ms / 整形 {ms_asset}ms / 書き込み+DB {ms_write}ms"
+    );
+
+    Ok(ArchiveOutcome { meta, token })
+}
+
+/// 同期レンダリング結果。doc はここで生成し、この関数を出る時点で必ず drop される。
+struct Rendered {
+    body_html: String,
+    /// 原本の html/body が持っていたクラス。魚拓側ラッパーへ引き継ぎ、
+    /// 元サイトのレイアウト分岐（body.layout-3-r など）を保つ。
+    body_classes: String,
+    /// 原本の html/body が持っていた配色テーマ属性（`data-bs-theme="dark"` など）。
+    /// クラスと同じくラッパーへ載せ直さないと、CSS の `[data-bs-theme=dark]`
+    /// が不成立になって文字色だけ既定（黒）に戻る。
+    theme_attrs: String,
+    /// 原本の html/body が持っていたインライン style。
+    /// rem の基準（html の font-size）や既定の書体はここにしか無いことがあるので、
+    /// 魚拓側の <html> と .g-page の両方へ同じ値を載せ直す。
+    root_style: String,
+    text: String,
+    markdown: String,
+    title: String,
+    description: String,
+    lang: String,
+}
+
+/// 描画後の DOM を本文にするかどうかを決めて、必要ならヘッドレス Chrome を回す。
+///
+/// - off:    常に素の HTML を使う
+/// - auto:   JS で組み上がる型（SPA・CSR）と判定できた時だけ回す
+/// - always: 常に回す（JS 前提のサイトを確実に残したい時の逃げ道）
+///
+/// auto で描画しない頁でも、押すと本文が増えるボタン（「もっと見る」など）が
+/// あれば、操作のためだけに Chrome を 1 回回す。描画は要らないが操作は要る、
+/// という頁（サーバ側で本文を出すが追加分だけ JS で取る形）を取りこぼさない。
+///
+/// 予算は 2 段構え。既定予算で描いた結果がまだ殻なら、大きい予算で一度だけ描き直す。
+/// 常に大きい予算にすると遅いサイトを毎回待たせるので、足りない時だけ払う。
+///
+/// 失敗しても魚拓自体は続けたいので、エラーは握って None を返す（素の HTML で続行）。
+/// 描画を 1 段だけ回す。予算と「押すところまでやるか」の組み合わせで入口が
+/// 4 つに分かれているので、呼び出し側の分岐をここに閉じ込める。
+async fn render_once(
+    url: &Url,
+    budget_ms: Option<u32>,
+    interact: bool,
+    pre: Option<cdp::Prefetch>,
+) -> Result<String> {
+    let budget = budget_ms.unwrap_or(render::DEFAULT_BUDGET_MS);
+    if interact {
+        render::render_dom_interactive_with_budget(url.as_str(), budget, pre).await
+    } else {
+        render::render_dom_with_budget(url.as_str(), budget, pre).await
+    }
+}
+
+async fn render_document(
+    url: &Url,
+    source: &str,
+    quick: bool,
+    pre: Option<cdp::Prefetch>,
+) -> Option<String> {
+    if render::mode_label() == "off" {
+        return None;
+    }
+    // 素の HTML を取れずにブラウザへ回ってきた場合、手元の source は空。
+    // 空文字を下の looks_* に通すと「要素が 60 未満＝器が小さい＝描画不要」に
+    // 落ちて描かれずに終わるので、ここだけは描画を強制する。
+    let forced = source.is_empty();
+    // 「描画が要るか」と「押すと本文が増えるか」は別の話。素の HTML で本文が
+    // 出ている頁（SSR）でも、追加回答を JS で取りに行く「もっと見る」だけは
+    // 押さないと中身が入らない。描画が要らない頁でも、押すべきものがあるなら
+    // 操作のためだけに Chrome を 1 回回す。
+    let needs_press = cdp::needs_interaction(source);
+    // 押すべきものが素の HTML に見えているなら、描画のついでに押してしまえる。
+    // そうしないと描画段と操作段で Chrome を二度起動し、同じ頁を二度読む
+    // （実測: x.com は 1 回目 26.0 秒＋2 回目 37.4 秒で、待ちの大半が重複）。
+    // 動画だけの頁は対象外＝出したいのは操作バーだけで、クリックの 3 ラウンドは無駄。
+    let press_reason = cdp::interaction_reasons(source);
+    let press_now = needs_press
+        && press_reason != "動画"
+        && !interaction_is_pointless(&press_reason, source);
+    // 殻マーカーが無くても、素の HTML の本文が薄ければ描いて確かめる。
+    // 実測: ヤフオク（可視 2,071 字・要素 894）・ニコニコ（475 字）・じゃらん
+    // （1,335 字）はどれもマーカーが無く、描画段に入らないまま殻を保存していた。
+    let thin = render::mode_label() == "auto" && render::looks_thin(source);
+    let want_render = forced
+        || render::mode_label() == "always"
+        || (render::mode_label() == "auto"
+            && (render::looks_script_driven(source) || thin || render::has_js_slider(source)));
+    if want_render {
+        // 次は素の HTML を待たずに読み始められるよう、このホストを覚えておく。
+        cdp::note_render_host(url.as_str());
+    }
+    if !want_render && !needs_press {
+        return None;
+    }
+    if render::chrome_path().is_none() {
+        eprintln!("[webfossil] Chrome が見つからないので素の HTML で保存します");
+        return None;
+    }
+    let phase = std::time::Instant::now();
+    // 描画段で「押す」まで済ませたかどうか。済んでいれば、操作のためだけに
+    // Chrome をもう一度起動して同じ頁を読み直す必要はない。
+    let mut interacted_in_render = want_render && press_now;
+    // 先に起動だけしておいた Chrome は 1 回目の描画でしか使えない（使い切り）。
+    let mut pre = pre;
+    let mut best = if want_render {
+        let plain_len = render::plain_text_len(source);
+        // 既定の予算で時間切れになる頁がある（実測: note.com は 0〜12 秒通信すら
+        // 始まらず、12000 ミリ秒の予算では殻のまま打ち切られた）。時間切れは
+        // 「まだ描き終わっていない」の意味なので、深い予算で一度だけ描き直す。
+        let mut rendered = match render_once(url, None, press_now, pre.take()).await {
+            Ok(dom) => dom,
+            Err(e) => {
+                eprintln!("[webfossil] 既定の予算で時間切れ（深い予算で描き直します）: {e}");
+                match render_once(url, Some(render::DEEP_BUDGET_MS), press_now, None).await {
+                    Ok(deep) => deep,
+                    Err(e2) => {
+                        eprintln!("[webfossil] レンダリングを諦めました（素の HTML で保存します）: {e2}");
+                        return None;
+                    }
+                }
+            }
+        };
+        // 本文が組み上がっていても、コメント欄だけ空のことがある（予算内に
+        // 後から読まれる分が間に合わない）。その場合も追い描画へ落とす。
+        // 元から小さい頁（example.com 級）は本文が 200 字に満たないので
+        // looks_unrendered() が常に真になり、毎回まるごと描き直していた。
+        // 1 回の描画が数秒になった今は、それがそのまま所要時間の二重払いになる。
+        // ただし器だけの殻（`#root`・`#page-manager` 等が空タグ）は、要素数が
+        // 少なくても追い描画の対象。1 回目が早すぎて殻を掴んだだけなので。
+        let tiny = render::element_count(&rendered) < TINY_PAGE_ELEMENTS
+            && !render::has_empty_shell(&rendered);
+        // 速さ優先では追い描画もしない（1.2 秒で切ったぶん殻に見えることがあるだけで、
+        // もう一度 20 秒級の予算で描き直すと 5 秒の約束が崩れる）。
+        if !quick && !tiny && (render::looks_unrendered(&rendered, plain_len) || render::comments_empty(&rendered)) {
+            // 1 回目は殻だった。大きい予算で描き直し、増えていればそちらを採る。
+            match render_once(url, Some(render::DEEP_BUDGET_MS), press_now, None).await {
+                Ok(deep) => {
+                    if render::plain_text_len(&deep) > render::plain_text_len(&rendered) {
+                        rendered = deep;
+                    }
+                }
+                Err(e) => eprintln!("[webfossil] 追い描画に失敗しました（1 回目の結果で保存します）: {e}"),
+            }
+        }
+        rendered
+    } else {
+        // 描画は要らない。素の HTML を土台にして、押して増える分だけ取りに行く。
+        source.to_string()
+    };
+    // 描いた方が本文を失うことがある（WAF の差し替え頁を掴む・広告だけが残る等）。
+    // 薄い頁だからと描き直したのに、素の HTML の方が明確に厚いなら素を土台に戻す。
+    if thin {
+        let rendered_len = render::plain_text_len(&best);
+        let source_len = render::plain_text_len(source);
+        if rendered_len * 10 < source_len * 7 {
+            eprintln!(
+                "[webfossil] 描いた方が本文が薄いので素の HTML を土台に戻します（{rendered_len} 字 → {source_len} 字）"
+            );
+            best = source.to_string();
+            // 素の HTML に戻したので、押し込み済みの成果も一緒に捨てる。
+            interacted_in_render = false;
+        }
+    }
+    // ビューポートの外にある画像と畳まれた返信は、素の描画では中身が入らない。
+    // 魚拓の閲覧側は script を止めてあるので、保存後に埋まることもない。
+    // 遅延読み込みの痕跡があるときだけ、取得のあいだ Chrome を操作して取り直す。
+    let dump_ms = phase.elapsed().as_millis();
+    let reason = cdp::interaction_reasons(&best);
+    // 理由が動画だけなら、出したいのは操作バーだけ。スクロールとクリックの
+    // 3 ラウンドを回すと、装飾用の動画しか無い頁で 49 秒空振りする（実測: github）。
+    let controls_only = reason == "動画";
+    // 描画段で押し込みまで済ませているなら、操作段は丸ごと飛ばす。
+    // 速さ優先では、押す段そのものを丸ごと省く（押した先の見た目は落ちる）。
+    let skip_capture = quick || (interacted_in_render && !controls_only);
+    if cdp::needs_interaction(&best) && !interaction_is_pointless(&reason, &best) && !skip_capture {
+        let reason = reason.as_str();
+        let t = std::time::Instant::now();
+        let outcome = if controls_only {
+            cdp::capture_controls_only(url.as_str(), cdp::DEFAULT_SETTLE_MS).await
+        } else {
+            // 描画段がもう「落ち着くまで」見ているので、待ちの下限を下げた入口を使う。
+            cdp::capture_settled(url.as_str(), cdp::DEFAULT_SETTLE_MS).await
+        };
+        match outcome {
+            Ok(interactive) => {
+                let took = (interactive.len(), t.elapsed().as_millis());
+                let swapped = prefer(&interactive, &best);
+                eprintln!(
+                    "[webfossil] 段の内訳: 描画 {dump_ms}ms / 操作 {}ms（{} バイト・{}・理由 {reason}{}・{}）",
+                    took.1,
+                    took.0,
+                    if swapped { "採用" } else { "不採用" },
+                    if controls_only { "・バーのみ" } else { "" },
+                    prefer_note(&interactive, &best)
+                );
+                if swapped {
+                    best = interactive;
+                }
+            }
+            Err(e) => eprintln!("[webfossil] 操作込みキャプチャを諦めました（描画結果で保存します）: {e}"),
+        }
+    } else if skip_capture {
+        eprintln!("[webfossil] 段の内訳: 描画 {dump_ms}ms / 操作なし（描画段で押し込み済み）");
+    } else {
+        eprintln!("[webfossil] 段の内訳: 描画 {dump_ms}ms / 操作なし");
+    }
+    Some(best)
+}
+
+/// 取得し直した DOM のほうが「読み込み済みの画像が多く、本文も短くない」か。
+///
+/// 空の img の少なさで比べると、返信を開いて新しく増えた分だけ不利になる。
+/// 比べるのは「実際に埋まった数」で、同数なら本文の長さで決める。
+/// 採否の内訳をログ用に短く返す（採用側が左・いま保持している側が右）。
+fn prefer_note(candidate: &str, current: &str) -> String {
+    format!(
+        "pending {}→{} / pop {}→{} / img {}→{} / text {}→{}",
+        cdp::has_pending_hint(current) as u8,
+        cdp::has_pending_hint(candidate) as u8,
+        pop_count(current),
+        pop_count(candidate),
+        cdp::img_counts(current).0,
+        cdp::img_counts(candidate).0,
+        render::plain_text_len(current),
+        render::plain_text_len(candidate)
+    )
+}
+/// これ未満の要素数なら「元から小さい頁」と見なす。
+/// 描画の追い打ち（深い予算での描き直し）は、殻を掴んだときの保険なので、
+/// 元から小さい頁（example.com は 22 要素）には要らない。
+const TINY_PAGE_ELEMENTS: usize = 80;
+
+/// 取得のときに開いて控えたメニュー（`data-gy-pop`）の数。
+fn pop_count(dom: &str) -> usize {
+    dom.matches("data-gy-pop=").count()
+}
+
+/// 操作段を丸ごと省いてよいか。
+///
+/// 理由が「空 img」だけで、しかも本文と画像が既に十分ある頁は、Chrome を
+/// 操作して取り直しても増えない。実測では Wikipedia が 15→15 枚・本文
+/// 16,577→16,328 字のまま 31.9 秒を捨てていた（＝品質に寄与しない待ち）。
+fn interaction_is_pointless(reason: &str, dom: &str) -> bool {
+    reason == "空img" && cdp::img_counts(dom).0 >= 8 && render::plain_text_len(dom) >= 2000
+}
+
+fn prefer(candidate: &str, current: &str) -> bool {
+    // 「取得中です。」の置き場所が残っている側は、まだ中身が来ていない。
+    // 中身が入った側があれば、画像の数に関わらずそちらを採る。
+    if cdp::has_pending_hint(candidate) != cdp::has_pending_hint(current) {
+        return !cdp::has_pending_hint(candidate);
+    }
+    // 押したときだけ湧くメニューの中身は、操作した側にしか無い。
+    // 本文の長さや画像の数で負けていても、こちらを採らないと永久に失われる。
+    if pop_count(candidate) != pop_count(current) {
+        return pop_count(candidate) > pop_count(current);
+    }
+    let filled = |dom: &str| cdp::img_counts(dom).0;
+    let text = |dom: &str| render::plain_text_len(dom);
+    if filled(candidate) != filled(current) {
+        return filled(candidate) > filled(current);
+    }
+    text(candidate) > text(current)
+}
+
+fn render_archive(
+    source: &str,
+    document_url: &Url,
+    saved: &BTreeMap<String, String>,
+    snapshot: bool,
+    media_hint: &str,
+    media_seed: Option<&str>,
+) -> Result<Rendered> {
+    let prepared = sanitize::prepare_hinted(source, document_url, media_hint)?;
+    if let Some(seed) = media_seed {
+        // 再生要素に仮の URL を差し込み、下の apply_rewrites で /r/{hash} に置き換える。
+        sanitize::attach_media_seed(&prepared.doc, seed);
+    }
+    let body_classes = if snapshot {
+        document_class_attr(&prepared.doc)
+    } else {
+        String::new()
+    };
+    if snapshot {
+        apply_rewrites(&prepared.doc, saved, &prepared.base);
+        // ラッパー自身が引き継ぐ body クラスを scope_css に渡す。`.srp{container-type:…}`
+        // のような body 向け宣言を `.g-page.srp` にも当てるため（子孫形だけだと
+        // ラッパー自身には当たらない）。
+        let wrapper_classes: Vec<String> =
+            body_classes.split_whitespace().map(str::to_string).collect();
+        scope_styles(
+            &prepared.doc,
+            GY_PAGE_SCOPE,
+            document_url,
+            saved,
+            &wrapper_classes,
+        );
+    }
+    let root_style = if snapshot {
+        document_root_style(&prepared.doc)
+    } else {
+        String::new()
+    };
+    let theme_attrs = if snapshot {
+        document_theme_attrs(&prepared.doc)
+    } else {
+        String::new()
+    };
+    let body_html = serialize_body(&prepared.doc)?;
+    let text = sanitize::extract_text(&prepared.doc);
+    let markdown = sanitize::to_markdown(&prepared.doc, &prepared.title, prepared.base.as_str());
+    Ok(Rendered {
+        body_html,
+        body_classes,
+        theme_attrs,
+        root_style,
+        text,
+        markdown,
+        title: prepared.title.clone(),
+        description: prepared.description.clone(),
+        lang: prepared.lang.clone(),
+    })
+}
+
+/// 素材の保存先。同じ内容（sha256 一致）は 1 つに畳み、総量上限を超えたら捨てる。
+#[derive(Default)]
+struct ResourceSink {
+    by_hash: BTreeMap<String, (String, u64)>,
+    saved: BTreeMap<String, String>,
+    total: u64,
+}
+
+impl ResourceSink {
+    /// 保存できたら内容の hash を返す。上限超過・書き込み失敗なら None。
+    async fn store(
+        &mut self,
+        state: &Arc<AppState>,
+        url: &Url,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Option<String> {
+        let hash = util::sha256_hex(bytes);
+        if self.by_hash.contains_key(&hash) {
+            self.saved.insert(url.to_string(), hash.clone());
+            return Some(hash);
+        }
+        if self.total + bytes.len() as u64 > fetch::MAX_TOTAL_RESOURCES as u64 {
+            return None;
+        }
+        let path = state.blob_path(&hash);
+        if !path.exists() {
+            let dir = path.parent()?.to_path_buf();
+            tokio::fs::create_dir_all(&dir).await.ok()?;
+            tokio::fs::write(&path, bytes).await.ok()?;
+        }
+        self.total += bytes.len() as u64;
+        self.by_hash
+            .insert(hash.clone(), (mime.to_string(), bytes.len() as u64));
+        self.saved.insert(url.to_string(), hash.clone());
+        Some(hash)
+    }
+}
+
+/// CSS を保存する。中の url()/@import も素材として取り込み、参照を /r/{hash} に差し替える。
+/// 深さ MAX_CSS_DEPTH まで再帰し、それ以上は中の参照を潰して外部 URL を残さない。
+async fn store_css(
+    state: &Arc<AppState>,
+    sink: &mut ResourceSink,
+    url: &Url,
+    body: &[u8],
+    mime: &str,
+    depth: usize,
+    budget: &mut usize,
+    cookies: Option<&[fetch::CookiePair]>,
+) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let text = String::from_utf8_lossy(body).into_owned();
+    let refs = sanitize::css_references(&text, url);
+    let mut nested: BTreeMap<String, String> = BTreeMap::new();
+    let mut deeper: Vec<(usize, Url, Vec<u8>, String)> = Vec::new();
+    if !refs.is_empty() {
+        let pending: Vec<(usize, sanitize::ResourceRequest)> = refs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    i,
+                    sanitize::ResourceRequest {
+                        url: r.url.clone(),
+                        kind: ResourceKind::Media,
+                    },
+                )
+            })
+            .collect();
+        for (i, req, fetched_res) in fetch_all(state, pending, cookies).await {
+            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
+                break;
+            }
+            let Ok(f) = fetched_res else {
+                continue;
+            };
+            let inner_mime = resource_mime(&f.content_type, req.kind, &req.url);
+            if inner_mime.starts_with("text/css") {
+                if depth < MAX_CSS_DEPTH {
+                    // 子の CSS を先に処理してから、その確定 hash を親へ差し込む
+                    deeper.push((i, req.url, f.body.to_vec(), inner_mime));
+                } else {
+                    // 深さ上限: これ以上たどらず、中の参照を潰した CSS を保存する
+                    let inner = String::from_utf8_lossy(&f.body).into_owned();
+                    let inner_refs = sanitize::css_references(&inner, &req.url);
+                    let rewritten = sanitize::rewrite_css(&inner, &inner_refs, &BTreeMap::new());
+                    // 深さ上限の CSS も .g-page 配下へ閉じ込める（外部 URL を残さない）
+                    let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
+                    if let Some(h) = sink
+                        .store(state, &req.url, scoped.as_bytes(), &inner_mime)
+                        .await
+                    {
+                        nested.insert(refs[i].url.to_string(), h);
+                    }
+                }
+            } else if let Some(h) = sink.store(state, &req.url, &f.body, &inner_mime).await {
+                nested.insert(refs[i].url.to_string(), h);
+            }
+        }
+    }
+    for (i, child_url, child_body, child_mime) in deeper {
+        if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
+            break;
+        }
+        let child = Box::pin(store_css(
+            state,
+            sink,
+            &child_url,
+            &child_body,
+            &child_mime,
+            depth + 1,
+            budget,
+            cookies,
+        ))
+        .await;
+        if let Some(h) = child {
+            nested.insert(refs[i].url.to_string(), h);
+        }
+    }
+    let rewritten = sanitize::rewrite_css(&text, &refs, &nested);
+    // 外部 CSS もインライン style と同じくスコープ化して保存する。
+    // これが無いと元サイトの body{...} や html{...} が魚拓ページの外枠まで効いてしまう。
+    let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
+    sink.store(state, url, scoped.as_bytes(), mime).await
+}
+/// 凍結した埋め込み枠に控えられた YouTube の動画 ID を拾う。重複は畳み、最大4本。
+fn yt_ids_in(html: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("data-gy-ytid=\"") {
+        let tail = &rest[pos + "data-gy-ytid=\"".len()..];
+        let Some(end) = tail.find('"') else { break };
+        let id = &tail[..end];
+        if id.len() >= 6
+            && id.len() <= 64
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !ids.iter().any(|x| x == id)
+        {
+            ids.push(id.to_string());
+            if ids.len() >= 4 {
+                break;
+            }
+        }
+        rest = &tail[end..];
+    }
+    ids
+}
+
+/// 素材の取得優先度。小さいほど先に取る。
+/// CSS は見た目の根幹なので最優先、画像・メディアは読める状態を保つため次点、
+/// script は実行しない（inert 保存）ので最後でよい。
+fn resource_rank(kind: ResourceKind) -> u8 {
+    match kind {
+        ResourceKind::Style => 0,
+        // フォントはアイコン（リガチャ）や書体を決めるので画像より先に取る。
+        // 落とすとアイコンが全部その語の文字として表示される。
+        ResourceKind::Font => 1,
+        ResourceKind::Image => 2,
+        ResourceKind::Media => 3,
+        ResourceKind::Script => 4,
+    }
+}
+
+/// 描画の裏で、素の HTML から拾える素材だけ先に取っておく。
+/// 描画後の一覧と URL が一致した分は、本体の波でそのまま使い回す。
+async fn prefetch_resources(
+    state: Arc<AppState>,
+    html: String,
+    base: Url,
+) -> HashMap<String, fetch::Fetched> {
+    let mut out: HashMap<String, fetch::Fetched> = HashMap::new();
+    let Ok(mut reqs) = sanitize::collect_resources_hinted(&html, &base, "") else {
+        return out;
+    };
+    reqs.sort_by_key(|r| resource_rank(r.kind));
+    let pending: Vec<_> = reqs
+        .into_iter()
+        .take(PREFETCH_RESOURCES)
+        .enumerate()
+        .collect();
+    let t = Instant::now();
+    let done = fetch_all(&state, pending, None).await;
+    let mut bytes = 0usize;
+    for (_, req, res) in done {
+        let Ok(f) = res else { continue };
+        bytes += f.body.len();
+        if bytes > PREFETCH_BYTES {
+            break;
+        }
+        out.insert(req.url.to_string(), f);
+    }
+    eprintln!(
+        "[webfossil] 素の HTML から拾える素材を {} 本ぶん先に取りました（{}ms・{}B）",
+        out.len(),
+        t.elapsed().as_millis(),
+        bytes
+    );
+    out
+}
+
+/// 素材を並列取得する。並列数は RESOURCE_CONCURRENCY まで、結果は要求順に戻す。
+async fn fetch_all(
+    state: &Arc<AppState>,
+    pending: Vec<(usize, sanitize::ResourceRequest)>,
+    cookies: Option<&[fetch::CookiePair]>,
+) -> Vec<(usize, sanitize::ResourceRequest, Result<fetch::Fetched>)> {
+    let http = state.http.clone();
+    let concurrency = resource_concurrency();
+    let cookies_owned: Option<Vec<fetch::CookiePair>> = cookies.map(|c| c.to_vec());
+    let mut done = futures::stream::iter(pending.into_iter().map(move |(index, req)| {
+        let http = http.clone();
+        let cookies_item = cookies_owned.clone();
+        async move {
+            let t_item = Instant::now();
+            let fetched_res = match &cookies_item {
+                Some(cs) => http.get_with_cookies(&req.url, fetch::MAX_RESOURCE, cs).await,
+                None => http.get(&req.url, fetch::MAX_RESOURCE).await,
+            };
+            let ms_item = t_item.elapsed().as_millis() as u64;
+            // 1 本だけ遅い素材が全体を決めるので、遅い個体は名前を出す
+            if ms_item >= 250 {
+                let size = fetched_res.as_ref().map(|f| f.body.len()).unwrap_or(0);
+                eprintln!("[webfossil] 遅い素材 {ms_item}ms {size}B {}", req.url);
+            }
+            (index, req, fetched_res)
+        }
+    }))
+    .buffer_unordered(concurrency)
+    .collect::<Vec<_>>()
+    .await;
+    // 後段の処理順（＝総量上限の切り方）は逐次取得時と同じに保つ
+    done.sort_by_key(|(index, _, _)| *index);
+    done
+}
+/// 先取りした結果を使い回して素材を並列取得する。返りは要求順。
+async fn fetch_all_cached(
+    state: &Arc<AppState>,
+    pending: Vec<(usize, sanitize::ResourceRequest)>,
+    cache: &mut HashMap<String, fetch::Fetched>,
+    cookies: Option<&[fetch::CookiePair]>,
+) -> Vec<(usize, sanitize::ResourceRequest, Result<fetch::Fetched>)> {
+    let mut hits = Vec::new();
+    let mut miss = Vec::new();
+    for (index, req) in pending {
+        match cache.remove(req.url.as_str()) {
+            Some(f) => hits.push((index, req, Ok(f))),
+            None => miss.push((index, req)),
+        }
+    }
+    let mut done = fetch_all(state, miss, cookies).await;
+    done.extend(hits);
+    done.sort_by_key(|(index, _, _)| *index);
+    done
+}
+
+fn resource_mime(ctype: &str, kind: ResourceKind, url: &Url) -> String {
+    let base = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !base.is_empty() && base != "application/octet-stream" {
+        return base;
+    }
+    let fallback = match kind {
+        ResourceKind::Image => "image/png",
+        ResourceKind::Media => "application/octet-stream",
+        ResourceKind::Style => "text/css",
+        ResourceKind::Script => "text/javascript",
+        ResourceKind::Font => "font/woff2",
+    };
+    mime_guess::from_path(url.path())
+        .first_raw()
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn apply_rewrites(doc: &kuchiki::NodeRef, saved: &BTreeMap<String, String>, doc_base: &Url) {
+    let nodes: Vec<kuchiki::NodeRef> = doc.descendants().collect();
+    for node in nodes {
+        let Some(el) = node.as_element() else { continue };
+        // srcset は候補ごとに置換する。取得できなかった候補は間引く。
+        let srcset = el
+            .attributes
+            .borrow()
+            .get("data-gyotaku-srcset")
+            .map(|s| s.to_string());
+        if let Some(raw) = srcset {
+            let mut kept: Vec<String> = Vec::new();
+            for item in raw.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let mut parts = item.split_whitespace();
+                let Some(src) = parts.next() else { continue };
+                let descriptor = parts.next().unwrap_or("");
+                if let Some(hash) = saved.get(src) {
+                    kept.push(if descriptor.is_empty() {
+                        format!("/r/{}", hash)
+                    } else {
+                        format!("/r/{} {}", hash, descriptor)
+                    });
+                }
+            }
+            if kept.is_empty() {
+                el.attributes.borrow_mut().remove("srcset");
+            } else {
+                el.attributes.borrow_mut().insert("srcset", kept.join(", "));
+            }
+            el.attributes.borrow_mut().remove("data-gyotaku-srcset");
+        }
+        let marker = el
+            .attributes
+            .borrow()
+            .get("data-gyotaku-src")
+            .map(|s| s.to_string());
+        // poster は src を持たない要素（video など）にも付くので marker と独立に処理する
+        let poster = el
+            .attributes
+            .borrow()
+            .get("data-gyotaku-poster")
+            .map(|s| s.to_string());
+        if let Some(poster) = poster {
+            match saved.get(&poster) {
+                Some(ph) => {
+                    el.attributes.borrow_mut().insert("poster", format!("/r/{ph}"));
+                }
+                None => {
+                    el.attributes.borrow_mut().remove("poster");
+                }
+            }
+            el.attributes.borrow_mut().remove("data-gyotaku-poster");
+        }
+        // style 属性の中の url() も素材に置き換える。インライン style は CSP の
+        // style-src 'unsafe-inline' で有効なので、外部 URL のままだと img-src 'self' に
+        // 阻かれて背景画像（YouTube のプレイヤーサムネイルなど）が出ない。
+        let inline = el
+            .attributes
+            .borrow()
+            .get("data-gyotaku-style")
+            .map(|s| s.to_string());
+        if let Some(raw) = inline {
+            let refs = sanitize::css_references(&raw, &doc_base);
+            if refs.is_empty() {
+                el.attributes.borrow_mut().remove("style");
+            } else {
+                let rewritten = sanitize::rewrite_css(&raw, &refs, saved);
+                el.attributes.borrow_mut().insert("style", rewritten);
+            }
+            el.attributes.borrow_mut().remove("data-gyotaku-style");
+        }
+        let name = el.name.local.to_string().to_ascii_lowercase();
+        // 再生も表示もできない video/audio は空枠を残さない（poster があれば静止画として残す）。
+        let bare_media = matches!(name.as_str(), "video" | "audio")
+            && el.attributes.borrow().get("src").is_none()
+            && el.attributes.borrow().get("poster").is_none()
+            && !node.children().any(|c| {
+                c.as_element()
+                    .map(|e| {
+                        let n = e.name.local.to_string().to_ascii_lowercase();
+                        n == "source" || n == "track"
+                    })
+                    .unwrap_or(false)
+            });
+        if bare_media {
+            node.detach();
+            continue;
+        }
+        let Some(marker) = marker else { continue };
+        // a の src はサムネイル URL の置き場（実測: ikioi-ranking.com の新着ライブ一覧は
+        // a.src にだけ画像 URL を置き、中の img は src を持たない）。a 自身に src を書いても
+        // 表示されないので、子孫の src 無し img に配る。
+        if matches!(name.as_str(), "a" | "area") {
+            if let Some(hash) = saved.get(&marker) {
+                let value = format!("/r/{hash}");
+                let mut target = node
+                    .descendants()
+                    .filter(|d| {
+                        d.as_element()
+                            .map(|e| has_class_token(e, "image"))
+                            .unwrap_or(false)
+                    })
+                    .find_map(|d| d.descendants().find(is_src_less_img));
+                if target.is_none() {
+                    target = node.descendants().find(is_src_less_img);
+                }
+                if let Some(e) = target.as_ref().and_then(|t| t.as_element()) {
+                    e.attributes.borrow_mut().insert("src", value);
+                }
+            }
+            // a の src は表示に使われないので残さない（元サイトの外部 URL を
+            // 保存物に持ち越さない）。
+            el.attributes.borrow_mut().remove("src");
+            el.attributes.borrow_mut().remove("data-gyotaku-src");
+            continue;
+        }
+        // picture 内の source は URL を srcset 側に持つ
+        let is_srcset = name == "source"
+            && el.attributes.borrow().get("srcset").is_some()
+            && el.attributes.borrow().get("src").is_none();
+        let target_attr = if name == "link" {
+            "href"
+        } else if is_srcset {
+            "srcset"
+        } else {
+            "src"
+        };
+        match saved.get(&marker) {
+            Some(hash) => {
+                let value = format!("/r/{hash}");
+                el.attributes
+                    .borrow_mut()
+                    .insert(target_attr, value.clone());
+
+            }
+            None => {
+                if name == "link" || name == "script" {
+                    node.detach();
+                } else {
+                    el.attributes.borrow_mut().remove(target_attr);
+                    // 素材を取れなかったメディアは空枠だけ残るので、poster も無ければ畳む。
+                    if matches!(name.as_str(), "video" | "audio")
+                        && el.attributes.borrow().get("poster").is_none()
+                    {
+                        node.detach();
+                    }
+                }
+            }
+        }
+        el.attributes.borrow_mut().remove("data-gyotaku-src");
+        el.attributes.borrow_mut().remove("data-gyotaku-poster");
+    }
+}
+
+/// class 属性に指定のトークンが含まれるか。
+fn has_class_token(el: &kuchiki::ElementData, token: &str) -> bool {
+    el.attributes
+        .borrow()
+        .get("class")
+        .map(|c| c.split_whitespace().any(|t| t == token))
+        .unwrap_or(false)
+}
+
+/// src も srcset も持たない img か（素材を後から配る先）。
+fn is_src_less_img(node: &kuchiki::NodeRef) -> bool {
+    let Some(el) = node.as_element() else { return false };
+    if !el.name.local.to_string().eq_ignore_ascii_case("img") {
+        return false;
+    }
+    let attrs = el.attributes.borrow();
+    attrs.get("src").is_none() && attrs.get("srcset").is_none()
+}
+
+/// head のうち本文の見た目を決める要素（style / link rel=stylesheet）か。
+fn is_head_style(node: &kuchiki::NodeRef) -> bool {
+    let Some(el) = node.as_element() else { return false };
+    let name = el.name.local.to_string().to_ascii_lowercase();
+    if name == "style" {
+        return true;
+    }
+    if name != "link" {
+        return false;
+    }
+    el.attributes
+        .borrow()
+        .get("rel")
+        .map(|rel| {
+            rel.to_ascii_lowercase()
+                .split_whitespace()
+                .any(|t| t == "stylesheet")
+        })
+        .unwrap_or(false)
+}
+
+/// 魚拓した CSS を scope（.g-page）配下へ閉じ込める。
+/// 元ページの html/body 用スタイルが魚拓ページの外枠まで届くのを防ぐ。
+/// あわせて中の url() を保存済みの /r/{hash} へ差し替える。これをしないと
+/// インライン style の中の Web フォントやロゴが外部 URL のまま残り、CSP に
+/// 阻まれて読めない（実測: one.google.com の魚拓でアイコンが全部 `check` という
+/// 文字に化け、Google One のロゴが消えた）。
+fn scope_styles(
+    doc: &kuchiki::NodeRef,
+    scope: &str,
+    base: &Url,
+    saved: &BTreeMap<String, String>,
+    wrapper_classes: &[String],
+) {
+    let Ok(sel) = doc.select("style") else { return };
+    let styles: Vec<kuchiki::NodeRef> = sel.into_iter().map(|el| el.as_node().clone()).collect();
+    for node in styles {
+        let mut css = String::new();
+        for child in node.children() {
+            if let NodeData::Text(t) = child.data() {
+                css.push_str(&t.borrow());
+            }
+        }
+        if css.trim().is_empty() {
+            continue;
+        }
+        let refs = sanitize::css_references(&css, base);
+        let rewritten = sanitize::rewrite_css(&css, &refs, saved);
+        let scoped = sanitize::scope_css_with_classes(&rewritten, scope, wrapper_classes);
+        let old: Vec<kuchiki::NodeRef> = node.children().collect();
+        for child in old {
+            child.detach();
+        }
+        node.append(kuchiki::NodeRef::new(NodeData::Text(std::cell::RefCell::new(
+            scoped,
+        ))));
+    }
+}
+
+fn serialize_body(doc: &kuchiki::NodeRef) -> Result<String> {
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    // head の style / link は本文の見た目を決めるので、複製では body の先頭へ繰り上げる
+    // （body.children() だけを書き出すと CSS が丸ごと落ちて素の HTML になる）
+    if let Ok(head) = doc.select_first("head") {
+        for child in head.as_node().children() {
+            if !is_head_style(&child) {
+                continue;
+            }
+            child
+                .serialize(&mut out)
+                .map_err(|e| anyhow!("HTMLの書き出しに失敗しました: {e}"))?;
+        }
+    }
+    let body = doc
+        .select_first("body")
+        .ok()
+        .map(|b| b.as_node().clone())
+        .unwrap_or_else(|| doc.clone());
+    for child in body.children() {
+        child
+            .serialize(&mut out)
+            .map_err(|e| anyhow!("HTMLの書き出しに失敗しました: {e}"))?;
+    }
+    String::from_utf8(out).map_err(|_| anyhow!("HTMLがUTF-8として不正です"))
+}
+
+/// 原本の html/body が持つクラス列を取り出す（魚拓側ラッパーへ引き継ぐため）。
+/// 記号を空白へ潰してから分割するので、属性として安全な文字だけが残る。
+fn document_class_attr(doc: &kuchiki::NodeRef) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for sel in ["html", "body"] {
+        let Ok(node) = doc.select_first(sel) else {
+            continue;
+        };
+        let attrs = node.attributes.borrow();
+        let Some(raw) = attrs.get("class") else {
+            continue;
+        };
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect();
+        for token in cleaned.split_whitespace() {
+            if !out.iter().any(|v| v == token) {
+                out.push(token.to_string());
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// 原本の html/body が持つ配色テーマの data 属性を取り出す。
+///
+/// Bootstrap 5.3 の `<nav data-bs-theme="dark">` のように、色は「属性 + CSS 変数」で
+/// 決まることがある。属性ごと捨てると変数が既定値（黒）へ戻り、暗い背景に
+/// 黒文字が乗る。ここでは sanitize が残すと決めた属性だけを、ラッパーへ
+/// 載せ直せる形（` data-bs-theme="dark"`）で組み立てる。
+fn document_theme_attrs(doc: &kuchiki::NodeRef) -> String {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for sel in ["html", "body"] {
+        let Ok(node) = doc.select_first(sel) else {
+            continue;
+        };
+        let attrs = node.attributes.borrow();
+        for (name, value) in attrs.map.iter() {
+            if !name.ns.to_string().is_empty() {
+                continue;
+            }
+            let local = name.local.to_string().to_ascii_lowercase();
+            if !sanitize::keeps_data_attribute(&local) {
+                continue;
+            }
+            if found.iter().any(|(n, _)| *n == local) {
+                continue;
+            }
+            found.push((local, util::escape(value.value.trim())));
+        }
+    }
+    let mut out = String::new();
+    for (name, value) in found {
+        out.push(' ');
+        out.push_str(&name);
+        out.push_str("=\"");
+        out.push_str(&value);
+        out.push('"');
+    }
+    out
+}
+
+/// 原本の html/body が持つインライン style を取り出す。
+///
+/// YouTube は `<html style="font-size:62.5%">` で rem の基準を 10px に落とし、
+/// 文字サイズの大半を rem で書いている。この宣言を捨てると 1rem=16px に戻って
+/// 全体が 1.6 倍に膨らむので、文書ルートの宣言だけは忠実に引き継ぐ。
+/// 属性値として危険な並び（タグ境界・javascript: URL）だけ落としておく。
+fn document_root_style(doc: &kuchiki::NodeRef) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for sel in ["html", "body"] {
+        let Ok(node) = doc.select_first(sel) else {
+            continue;
+        };
+        let attrs = node.attributes.borrow();
+        let Some(raw) = attrs.get("style") else {
+            continue;
+        };
+        let style = raw.trim().trim_end_matches(';').trim();
+        if style.is_empty() || out.iter().any(|v| v == style) {
+            continue;
+        }
+        out.push(style.to_string());
+    }
+    let joined = out.join("; ");
+    joined
+        .replace('<', "")
+        .replace('>', "")
+        .replace("javascript:", "")
+}
+
+/// 画面の外枠（head・ヘッダー・注記）を組み立てる。末尾は本文の直前まで。
+fn render_prefix(meta: &ArchiveMeta, base: &str, root_style: &str) -> String {
+    let title = util::escape(&meta.title);
+    let host = util::escape(&meta.host);
+    let final_url = util::escape(&meta.final_url);
+    // 可視時刻は表示用タイムゾーン（既定 JST）、機械可読は UTC のまま。
+    let created = util::local_human(meta.created_at);
+    let created_utc = util::rfc3339(meta.created_at);
+    let mut o = String::with_capacity(4096);
+    o.push_str("<!doctype html>\n<html lang=\"ja\"");
+    if !root_style.is_empty() {
+        // rem の基準は文書ルートで決まるので、魚拓側の html にも同じ宣言を置く。
+        o.push_str(&format!(" style=\"{}\"", util::escape(root_style)));
+    }
+    o.push_str("><head><meta charset=\"utf-8\">");
+    o.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    o.push_str("<meta name=\"robots\" content=\"noindex,nofollow,noarchive,noimageindex\">");
+    o.push_str(&format!("<title>{title} — WebFossil</title>"));
+    o.push_str("<link rel=\"stylesheet\" href=\"/style.css\">");
+    o.push_str("</head><body class=\"g-body\">");
+    o.push_str("<header class=\"g-bar\"><div class=\"g-bar-in\">");
+    o.push_str("<span class=\"g-mark\">魚拓</span>");
+    if meta.host.trim().is_empty() {
+        o.push_str(&format!("<span class=\"g-host\">{host}</span>"));
+    } else {
+        o.push_str(&format!(
+            "<a class=\"g-host g-hostlink\" href=\"/host/{}\">{host}</a>",
+            util::urlencode(&meta.host)
+        ));
+    }
+    o.push_str("<nav class=\"g-nav\">");
+    o.push_str(&format!("<a href=\"/a/{0}\" class=\"on\">HP</a>", meta.id));
+    o.push_str(&format!("<a href=\"/a/{0}/markdown\">MD</a>", meta.id));
+    o.push_str(&format!("<a href=\"/a/{0}/text\">TXT</a>", meta.id));
+    if !meta.host.trim().is_empty() {
+        o.push_str(&format!(
+            "<a href=\"/host/{}\">同じサイト</a>",
+            util::urlencode(&meta.host)
+        ));
+    }
+    if !meta.url.trim().is_empty() {
+        o.push_str(&format!(
+            "<a href=\"/url/{}\">同じURL</a>",
+            util::urlencode(&meta.url)
+        ));
+    }
+    o.push_str("</nav>");
+    // バーから直接魚拓を取れるようにする。一覧頁の大きなフォームと違い、
+    // 幅 190px の1行に収め、送信後は作成頁を挟まず魚拓へ 302 する（go=1）。
+    o.push_str("<form class=\"g-quick\" method=\"post\" action=\"/archive\">");
+    o.push_str("<input type=\"url\" name=\"url\" required placeholder=\"URL を貼り付けて魚拓\" aria-label=\"魚拓にする URL\">");
+    o.push_str("<input type=\"hidden\" name=\"go\" value=\"1\">");
+    o.push_str("<button type=\"submit\" aria-label=\"この URL の魚拓を取る\">魚拓</button>");
+    o.push_str("</form></div>");
+    o.push_str(&format!(
+        "<div class=\"g-meta\"><span><time datetime=\"{created_utc}\">{created}</time></span><span class=\"g-dot\"></span>"
+    ));
+    o.push_str(&format!("<span>{}</span><span class=\"g-dot\"></span>", util::format_bytes(meta.size)));
+    o.push_str(&format!("<span>{}点の素材</span>", meta.resource_count));
+    o.push_str("</div></header>");
+    o.push_str("<div class=\"g-note\">この複製は取得時点の見た目を保存したものです。元サイトとは内容が異なる場合があります。");
+    o.push_str(&format!(
+        "<a href=\"{final_url}\" rel=\"noopener noreferrer nofollow\" target=\"_blank\">原本</a>"
+    ));
+    o.push_str(&format!("<span class=\"g-canonical\">{base}/a/{}</span>", meta.id));
+    o.push_str("</div>");
+    o
+}
+
+pub fn render_page(
+    meta: &ArchiveMeta,
+    body: &str,
+    body_classes: &str,
+    theme_attrs: &str,
+    root_style: &str,
+    base: &str,
+) -> String {
+    let mut o = render_prefix(meta, base, root_style);
+    o.reserve(body.len() + 1024);
+    o.push_str(PAGE_MARK);
+    o.push_str("<div class=\"g-page");
+    if !body_classes.is_empty() {
+        o.push(' ');
+        o.push_str(body_classes);
+    }
+    o.push('"');
+    // 配色テーマの属性はクラスと同じくラッパーが引き継ぐ（CSS 側のスコープは
+    // `.g-page[data-bs-theme=dark]` と `.g-page [data-bs-theme=dark]` の両方を見る）。
+    o.push_str(theme_attrs);
+    if !root_style.is_empty() {
+        // 書体の継承もここで確保する（外枠 body の指定を魚拓の中身へ降ろさない）。
+        o.push_str(&format!(" style=\"{}\"", util::escape(root_style)));
+    }
+    o.push('>');
+    o.push_str(body);
+    o.push_str("</div><style class='g-guard'>.g-page{overflow:visible !important;max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 !important;border:0 !important}</style></main>");
+    o.push_str("<footer class=\"g-foot\"><span>webfossil</span>");
+    o.push_str(&format!("<span>{}</span>", util::escape(&meta.final_url)));
+    o.push_str("</footer></body></html>");
+    o
+}
+
+/// 保存済みの頁 HTML に残る prefers-color-scheme 依存の CSS を取り除く。
+///
+/// 魚拓は取得時点の見た目を固定して残すものなので、閲覧者の OS がダークだと
+/// 地の色だけ黒くなって文字が読めなくなる規則は残さない。新しい魚拓は作成時に
+/// sanitize::scope_css が落とすが、それ以前に保存した頁には残っているため、
+/// 配信時と起動時の掃除で補正する。変わらなければ None。
+pub fn scrub_stored_color_scheme(html: &str) -> Option<String> {
+    if !html.contains("prefers-color-scheme") {
+        return None;
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    let mut changed = false;
+    while let Some(open) = rest.find("<style") {
+        let Some(gt) = rest[open..].find('>') else { break };
+        let body_at = open + gt + 1;
+        let Some(close_rel) = rest[body_at..].find("</style>") else { break };
+        let body = &rest[body_at..body_at + close_rel];
+        out.push_str(&rest[..body_at]);
+        if body.contains("prefers-color-scheme") {
+            let cleaned = sanitize::strip_color_scheme_media(body);
+            if cleaned != body {
+                changed = true;
+            }
+            out.push_str(&cleaned);
+        } else {
+            out.push_str(body);
+        }
+        rest = &rest[body_at + close_rel..];
+    }
+    out.push_str(rest);
+    if changed { Some(out) } else { None }
+}
+/// 保存済みの頁の <html> 開始タグからインライン style を取り出す。
+///
+/// 外枠だけを組み直すとき（refresh_page_chrome）に、本文へ載せた文書ルートの
+/// 宣言をそのまま引き継ぐために使う。ここで取り違えると、配信のたびに外枠が
+/// 別物と判定されて書き戻しが延々と続くので、必ず頁から読む。
+fn stored_root_style(html: &str) -> String {
+    let Some(at) = html.find("<html") else {
+        return String::new();
+    };
+    let Some(rel_end) = html[at..].find('>') else {
+        return String::new();
+    };
+    let tag = &html[at..at + rel_end];
+    let Some(k) = tag.find("style=\"") else {
+        return String::new();
+    };
+    let body = &tag[k + 7..];
+    let Some(q) = body.find('\"') else {
+        return String::new();
+    };
+    body[..q]
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+/// 保存済みの頁 HTML の外枠だけを現行のものへ差し替える。
+/// 本文（PAGE_MARK 以降）はそのまま残す。差が無ければ None。
+/// 時刻の表示形式やヘッダーの構成を変えたとき、既存の魚拓にも反映させるために使う。
+pub fn refresh_page_chrome(html: &str, meta: &ArchiveMeta, base: &str) -> Option<String> {
+    let at = html.find(PAGE_MARK)?;
+    let root_style = stored_root_style(html);
+    let prefix = render_prefix(meta, base, &root_style);
+    if html.starts_with(&prefix) {
+        return None;
+    }
+    let mut o = String::with_capacity(prefix.len() + html.len() - at);
+    o.push_str(&prefix);
+    o.push_str(&html[at..]);
+    Some(o)
+}
+
+/// 保存物の `<video>` に焼き付いた `controls` 属性を落とす。
+/// ブラウザ標準の操作子はサイト純正の操作バーと二重に重なるため、配信時にも必ず外す。
+/// ビューアの script が動かない環境（script 不達・古いキャッシュ・別ブラウザ）でも
+/// 二重にならないよう、JS ではなくサーバ側で消す。
+pub fn strip_video_controls(html: &str) -> Cow<'_, str> {
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0usize;
+    let mut changed = false;
+    let mut i = 0usize;
+    while let Some(rel) = find_video_start(&html[i..]) {
+        let start = i + rel;
+        let Some(end_rel) = html[start..].find('>') else { break };
+        let end = start + end_rel + 1;
+        if let Some(tag) = remove_controls_attr(&html[start..end]) {
+            out.push_str(&html[last..start]);
+            out.push_str(&tag);
+            last = end;
+            changed = true;
+        }
+        i = end;
+    }
+    if changed {
+        out.push_str(&html[last..]);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(html)
+    }
+}
+
+/// 大文字小文字を無視して `<video` の位置を返す。
+fn find_video_start(hay: &str) -> Option<usize> {
+    let b = hay.as_bytes();
+    let mut i = 0usize;
+    while i + 6 <= b.len() {
+        if b[i] == b'<' && b[i + 1..i + 6].eq_ignore_ascii_case(b"video") {
+            let after = b.get(i + 6).copied().unwrap_or(b'>');
+            if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 開始タグ1個から `controls` 属性だけを取り除く。無ければ None。
+fn remove_controls_attr(tag: &str) -> Option<String> {
+    let b = tag.as_bytes();
+    let mut out = String::with_capacity(tag.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < b.len() {
+        if !b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let n = i + 1;
+        if n + 8 > b.len() || !b[n..n + 8].eq_ignore_ascii_case(b"controls") {
+            i += 1;
+            continue;
+        }
+        let after = b.get(n + 8).copied().unwrap_or(b'>');
+        if after != b'=' && after != b'/' && after != b'>' && !after.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut j = n + 8;
+        if after == b'=' {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+            if j < b.len() && (b[j] == b'\"' || b[j] == b'\'') {
+                let q = b[j];
+                j += 1;
+                while j < b.len() && b[j] != q { j += 1; }
+                if j < b.len() { j += 1; }
+            } else {
+                while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' { j += 1; }
+            }
+        }
+        out.push_str(&tag[copied..i]);
+        copied = j;
+        i = j;
+        changed = true;
+    }
+    if changed {
+        out.push_str(&tag[copied..]);
+        Some(out)
+    } else {
+        None
+    }
+}
+pub fn render_text_page(meta: &ArchiveMeta, text: &str, base: &str) -> String {
+    let escaped = util::escape(text);
+    render_page(meta, &format!("<pre class=\"g-text\">{escaped}</pre>"), "", "", "", base)
+}
+
+pub async fn load_page(state: &Arc<AppState>, id: &str) -> Result<Option<Arc<PageData>>> {
+    if let Some(hit) = state.cache.get(id) {
+        if hit.0.elapsed() < CACHE_TTL {
+            return Ok(Some(hit.1.clone()));
+        }
+    }
+    let Some(stored) = state.db.get_archive(id).await? else {
+        return Ok(None);
+    };
+    let stored_html = tokio::fs::read_to_string(state.page_path(id, "html"))
+        .await
+        .unwrap_or_default();
+    // 外枠は作成時に焼き込まれる。配信時に現行の見た目へ寄せておくと、
+    // 時刻表示やヘッダーの変更が既存の魚拓にもそのまま効く（--tz の変更にも追随）。
+    let html = match refresh_page_chrome(&stored_html, &stored.meta, &state.base) {
+        Some(fixed) => fixed,
+        None => stored_html,
+    };
+    // 古い保存物には prefers-color-scheme 依存の CSS が残っている。配信時に落として
+    // ライト固定にする（閲覧者の OS 設定で配色が変わらないように）。
+    let html = match scrub_stored_color_scheme(&html) {
+        Some(fixed) => fixed,
+        None => html,
+    };
+    let md = tokio::fs::read_to_string(state.page_path(id, "md"))
+        .await
+        .unwrap_or_default();
+    let text = tokio::fs::read_to_string(state.page_path(id, "txt"))
+        .await
+        .unwrap_or_default();
+    let data = Arc::new(PageData {
+        meta: stored.meta,
+        html,
+        md,
+        text,
+    });
+    if state.cache.len() >= CACHE_MAX {
+        let oldest = state
+            .cache
+            .iter()
+            .min_by_key(|e| e.value().0)
+            .map(|e| e.key().clone());
+        if let Some(k) = oldest {
+            state.cache.remove(&k);
+        }
+    }
+    state.cache.insert(id.to_string(), (Instant::now(), data.clone()));
+    Ok(Some(data))
+}
+
+/// 個別ページに「このURLの過去魚拓」を差し込む。
+/// 生成済みの pages/{id}.html は書き換えず、配信時に本文の直前へ挿入する
+/// （既存ページにも効き、md/text 側は汚さない）。
+pub const HISTORY_CHIPS: usize = 12;
+
+pub async fn page_with_history(state: &Arc<AppState>, page: &Arc<PageData>) -> String {
+    let raw = page.html.as_str();
+    let url = page.meta.url.trim();
+    if raw.is_empty() || url.is_empty() {
+        return page.html.clone();
+    }
+    // 生成済みの HTML には nav の「同じURL」が無いので、配信時に後付けする。
+    let nav_link = format!("<a href=\"/url/{}\">同じURL</a>", util::urlencode(url));
+    let base = if raw.contains("同じURL") {
+        page.html.clone()
+    } else {
+        match (raw.find("<nav class=\"g-nav\">"), raw.find("</nav>")) {
+            (Some(n), Some(e)) if e > n => {
+                let mut o = String::with_capacity(raw.len() + nav_link.len());
+                o.push_str(&raw[..e]);
+                o.push_str(&nav_link);
+                o.push_str(&raw[e..]);
+                o
+            }
+            _ => page.html.clone(),
+        }
+    };
+    let (total, items) = match state.db.list_by_url_with_total(url, HISTORY_CHIPS, 0).await {
+        Ok(v) => v,
+        Err(_) => return base,
+    };
+    let strip = templates::history_strip(&items, total, url, &page.meta.id);
+    if strip.is_empty() {
+        return base;
+    }
+    let Some(i) = base.find(PAGE_MARK) else {
+        return base;
+    };
+    let mut out = String::with_capacity(base.len() + strip.len());
+    out.push_str(&base[..i]);
+    out.push_str(&strip);
+    out.push_str(&base[i..]);
+    out
+}
+
+pub async fn read_resource(state: &Arc<AppState>, hash: &str) -> Result<Option<(ResourceInfo, Vec<u8>)>> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let Some(info) = state.db.get_resource(hash).await? else {
+        return Ok(None);
+    };
+    let bytes = tokio::fs::read(state.blob_path(hash)).await?;
+    Ok(Some((info, bytes)))
+}
+
+pub enum RemoveOutcome {
+    Deleted,
+    NotFound,
+    InvalidToken,
+}
+
+pub async fn remove_archive(state: &Arc<AppState>, id: &str, token: &str) -> Result<RemoveOutcome> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok(RemoveOutcome::InvalidToken);
+    }
+    let token_hash = util::sha256_hex(token.as_bytes());
+    match state.db.delete_archive(id, &token_hash).await? {
+        DeleteOutcome::NotFound => Ok(RemoveOutcome::NotFound),
+        DeleteOutcome::InvalidToken => Ok(RemoveOutcome::InvalidToken),
+        DeleteOutcome::Deleted(dead) => {
+            state.cache.remove(id);
+            for ext in ["html", "md", "txt"] {
+                let _ = tokio::fs::remove_file(state.page_path(id, ext)).await;
+            }
+            for hash in dead {
+                let _ = tokio::fs::remove_file(state.blob_path(&hash)).await;
+            }
+            if let Err(e) = ledger::tombstone(&state.data, id) {
+                eprintln!("[gyotaku] 削除を台帳へ記録できませんでした: {e}");
+            }
+            Ok(RemoveOutcome::Deleted)
+        }
+    }
+}
+
+/// 台帳と実体を突き合わせるときの材料（DB に載っている id と素材一覧）を作る。
+pub async fn verification_material(db: &Db) -> Result<Vec<(String, Vec<(String, u64)>)>> {
+    let metas = db.all_meta().await?;
+    let mut known = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let resources = db.resources_of(&meta.id).await?;
+        known.push((
+            meta.id.clone(),
+            resources.into_iter().map(|r| (r.hash, r.size)).collect(),
+        ));
+    }
+    Ok(known)
+}
+
+/// 台帳・保存物・素材を突き合わせる。ディスクを舐めるのでブロッキング側で走らせる。
+pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<ledger::Report> {
+    let known = verification_material(db).await?;
+    let dir = data.to_path_buf();
+    tokio::task::spawn_blocking(move || ledger::verify(&dir, &known, deep))
+        .await
+        .context("検算の実行に失敗しました")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_rewrites, prefer};
+    use kuchiki::traits::TendrilSink;
+    use reqwest::Url;
+    use std::collections::BTreeMap;
+
+    // 早期 navigate は「前回描いたホスト」でだけ効かせる。配線が外れると、
+    // 先読みした Chrome が頁を開かないまま、素の HTML を待って損をする。
+    #[test]
+    fn the_prefetch_gets_the_url_so_it_can_start_reading_early() {
+        let src = include_str!("service.rs");
+        assert!(
+            src.contains("cdp::prefetch(url.as_str())"),
+            "先読みに URL を渡す"
+        );
+        assert!(
+            src.contains("cdp::note_render_host(url.as_str())"),
+            "描くと決めたホストを覚える"
+        );
+    }
+
+    fn attr(node: &kuchiki::NodeRef, name: &str) -> Option<String> {
+        node.as_element()
+            .and_then(|e| e.attributes.borrow().get(name).map(|v| v.to_string()))
+    }
+
+    // ikioi-ranking.com の新着ライブはサムネイル URL を a の src にだけ置き、
+    // 中の img は src を持たない。a 自身に src を書いても表示されないので、
+    // 子孫の img へ配れているかを固定する。
+    #[test]
+    fn anchor_preview_src_is_handed_to_child_img() {
+        let html = concat!(
+            "<html><body>",
+            "<a class=\"preview\" href=\"https://www.youtube.com/watch?v=abc\" ",
+            "src=\"https://i.ytimg.com/vi/abc/mqdefault.jpg\" ",
+            "data-gyotaku-src=\"https://i.ytimg.com/vi/abc/mqdefault.jpg\">",
+            "<img class=\"site_icon\">",
+            "<div class=\"image\"><img></div>",
+            "</a>",
+            "</body></html>"
+        );
+        let doc = kuchiki::parse_html().one(html);
+        let mut saved: BTreeMap<String, String> = BTreeMap::new();
+        saved.insert(
+            "https://i.ytimg.com/vi/abc/mqdefault.jpg".to_string(),
+            "deadbeef".to_string(),
+        );
+        let base = Url::parse("https://ikioi-ranking.com/").unwrap();
+        apply_rewrites(&doc, &saved, &base);
+
+        let a = doc.select_first("a.preview").expect("a").as_node().clone();
+        assert_eq!(attr(&a, "src"), None, "a 自身に src を書いてはいけない");
+        assert_eq!(attr(&a, "data-gyotaku-src"), None, "マーカーは残さない");
+
+        let image = doc
+            .select_first("div.image img")
+            .expect("div.image img")
+            .as_node()
+            .clone();
+        assert_eq!(attr(&image, "src").as_deref(), Some("/r/deadbeef"));
+
+        let icon = doc
+            .select_first("img.site_icon")
+            .expect("img.site_icon")
+            .as_node()
+            .clone();
+        assert_eq!(attr(&icon, "src"), None, "配り先は div.image 配下を優先する");
+    }
+
+    // アットウィキの更新履歴は、素の HTML では「取得中です。」の置き場所だけが
+    // 残る。押して取り直した DOM のほうが画像が少なくても、中身が入っている
+    // 以上そちらを採らないと、魚拓は「取得中です。」のまま固まる。
+    #[test]
+    fn interactive_dom_wins_when_the_placeholder_is_gone() {
+        let pending = "<html><body><div class=\"atwiki_plugin_recent\">取得中です。</div></body></html>";
+        let filled = "<html><body><ul><li><a href=\"/r/a\">2026-11-16 更新した頁</a></li></ul></body></html>";
+        assert!(prefer(filled, pending), "中身が入った側を採る");
+        assert!(!prefer(pending, filled), "置き場所に戻してはいけない");
+        // どちらも置き場所が無いときは、これまで通り画像の数と本文の長さで比べる。
+        assert!(prefer("<html><body><p>長い本文がここにあります</p></body></html>", "<html><body></body></html>"));
+    }
+}
