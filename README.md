@@ -1812,3 +1812,27 @@ NY Times トップの魚拓では、上部いっぱいの購読帯（高さ270px
 Amazon は偽 ASIN で上流 502、実在 URL では正常。TikTok / Discord / LinkedIn / Hacker News は正常、
 Spotify / bilibili / NAVER は SVG ロゴ等の軽微な崩れのみで本文・レイアウトに影響なし。
 CodePen は JS 描画エディタの構造的制限。
+
+#### sweep9（Twitch の高さチェーン崩壊）を直す
+
+症状: Twitch トップが極小化して読めない。原因: .g-page 直下の描画ウェルが height:0 に潰れており
+（% チェーン切れ）、中身はあるのに画面に出ない。修正は配信側の一般則 fixCollapsedRoot: .g-page の
+最初の描画子が高さ 2px 未満かつ子孫に高さ 10px 超の要素があれば min-height:100vh を当てる
+（最大 5 回、data-gy-rootfix 刻印）。サイト名による分岐は無い。検証: 再撮影でダークテーマ・
+大カード・サイドバー・グリッドが正常描画。通常ページ（HN）の回帰なし。テスト 67/14/67 passed。
+同ラウンド確認: ABEMA は地域ブロック画面そのもの、livedoor / weathernews / Hacker News は正常。
+
+#### sweep10（ビューアのヘッダー帯が頁に被覆される）を直す
+
+症状: linear.app / chatgpt.com の魚拓でビューアの黒ヘッダーが見えず頁が画面最上部から始まる。
+原因: .g-page の transform:translateZ(0) が stacking context を作るため、中身の relative/fixed
+ルートが静的な外枠帯（header / .g-note）より上に描かれる。修正は配信側 CSS の一般則:
+body.g-body header と .g-note を position:relative + z-index:2147483000 にし（層の外）、
+最前面へ上げる。sticky にはせずスクロール挙動は不変。検証: 既存魚拓2件で帯の hit-test と
+行サンプリング（y10〜50 がビューア色 (13,12,10)）を確認。テスト 67/14/67 passed。
+同ラウンド確認: vercel / perplexity / deepseek / qiita / zenn / rakuten / duckduckgo /
+github（revealFrozen 回帰なし）は正常。figma のヒーロー canvas グラデーションが平坦な
+矩形ブロックに劣化（焼成タイミング疑い・軽微）。archive.org は上流 API が headless で
+取れず殻のみ（live でも25秒で本文0字＝パイプライン欠陥でない。実ブラウザ拡張の
+POST /api/v1/capture 経路で取る）。goo.ne.jp は DNS 解決失敗で取得不可。
+

@@ -20,12 +20,16 @@ pub const CSS: &str = r#"@layer g-chrome{:root{--bg:#12110f;--bg2:#191713;--fg:#
    レイアウトが padding の分だけ膨らんで右端が切れる（実測: X のポスト魚拓で
    サイドバーのカードが right=1408 まで伸びてクリップされた）。 */
 .g-page,.g-page *{box-sizing:content-box}
-html{-webkit-text-size-adjust:100%}
+/* 高さの割合チェーンはビューア側で定める。元サイトの html/body{height:100%} 規則は
+   スコープで .g-page 配下に閉じられ届かないため、魚拓の root{height:100%} が
+   自動高さの .g-page では 0 に潰れ、overflow:hidden の祖先に丸ごとクリップされる
+   （実測: Twitch 魚拓でカルーセル画像が一切描かれなかった）。 */
+html{-webkit-text-size-adjust:100%;height:100%}
 /* 土台の body 規則は外枠ページ専用（g-app）。魚拓ページの body.g-body まで暗色に
    染めると、元サイトが body を透過にしている場合、全面の透け先が白から自前の
    暗色に変わってしまう（実測: entry.uuum.jp の魚拓で、透過率の高い淡青セクション
    の黒文字が読めなくなった）。 */
-body.g-app{margin:0;background:var(--bg);color:var(--fg);font-family:"Hiragino Mincho ProN","Yu Mincho",YuMincho,"Noto Serif JP",serif;line-height:1.75;font-size:16px}
+body.g-app{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:"Hiragino Mincho ProN","Yu Mincho",YuMincho,"Noto Serif JP",serif;line-height:1.75;font-size:16px}
 a{color:var(--acc);text-decoration:none;border-bottom:1px solid rgba(200,162,90,.35)}
 a:hover{border-bottom-color:var(--acc)}
 .g-wrap{max-width:none;margin:0;padding:18px 20px 64px}
@@ -34,7 +38,7 @@ a:hover{border-bottom-color:var(--acc)}
 .g-side{min-width:0}
 .g-side .g-sec{margin-top:0;border-top:none;padding-top:0}
 .g-side .g-sec+.g-sec{margin-top:34px;border-top:1px solid var(--line);padding-top:26px}
-html body .g-page{max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 12px !important;border:0 !important}
+html body .g-page{max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 12px !important;border:0 !important;height:100% !important}
 .g-hostlink{border:none;color:var(--dim)}
 .g-hostlink:hover{color:var(--acc)}
 .g-brand{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}
@@ -90,7 +94,9 @@ html body .g-page{max-width:none !important;width:auto !important;min-width:0 !i
 .g-dot{width:3px;height:3px;background:var(--line);border-radius:50%;align-self:center;flex:0 0 auto}
 .g-note{max-width:none;margin:0;padding:3px 14px;background:#0d0c0a;color:#8d8473;font-size:10px;line-height:1.5;display:flex;gap:10px;flex-wrap:nowrap;align-items:center;white-space:nowrap;overflow:hidden}
 .g-canonical{margin-left:auto;font-family:ui-monospace,monospace;font-size:10px;opacity:.8}
-.g-content{max-width:none;margin:0;padding:0;overflow-wrap:break-word;display:flow-root;overflow:clip}
+/* 受け皿は高さ100%で割合チェーンを繋ぐ。縦にはみ出した分は窓スクロールへ
+   流すため overflow-y:visible（横だけ clip）。 */
+.g-content{max-width:none;margin:0;padding:0;overflow-wrap:break-word;display:flow-root;height:100%;overflow:clip;overflow-y:visible}
 .g-content img:not(.g-page *){max-width:100%;height:auto}
 .g-content pre:not(.g-page *){overflow:auto;background:#0d0c0a;padding:14px;border:1px solid var(--line);font-size:12px}
 .g-content table:not(.g-page *){max-width:100%;border-collapse:collapse}
@@ -141,6 +147,8 @@ html body .g-page{max-width:none !important;width:auto !important;min-width:0 !i
    原因が「画面外で待機している fixed/sticky・不可視要素」だけのときに
    限って clip を当てる（実装は viewer.rs の条件付きクリップ）。 */
 .g-page{min-height:calc(100vh - 64px);padding:0 12px;overflow-wrap:break-word;background:#fff;color:CanvasText;color-scheme:light;contain:style;transform:translateZ(0)}
+/* 外枠のヘッダー帯は頁より下に描けてはいけない。.g-page の transform が stacking context を作るため、中身の relative/fixed ルートが静的な外枠帯より上に描かれ、帯ごと被覆される（実測: linear.app / chatgpt.com の魚拓でビューアの黒ヘッダーが消えた）。帯を positioned + 最大級の z-index にして最前面へ上げる（層の外なので頁側 CSS に負けない）。sticky にはしない＝スクロール挙動は従来どおり。 */
+body.g-body header,body.g-body .g-note{position:relative;z-index:2147483000}
 .g-page img,.g-page video,.g-page iframe,.g-page table{max-width:100%}
 .g-page audio{width:100%}
 /* 取得できなかった画像は src を落として保存する。そのままだとブラウザが

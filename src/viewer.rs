@@ -889,6 +889,33 @@ const SCRIPT: &str = r##"
   // 頁の背景が透明に落ちている頁がある（!important な宣言が未定義変数で
   // 無効化され、unset になって透明になる）。マッチする規則から最後の
   // 非 !important な背景宣言を探し、探針要素で解決して頁へ塗る。
+  var rootFixRuns = 0;
+  // 割合高さのチェーンが潰れた魚拓（先頭の描画子が高さ0なのに中身は溢れている）を戻す。
+  // 元サイトの html/body{height:100%} はスコープで届かず、root の % 高さも
+  // flex 子では効かないため、絶対値の min-height:100vh で床を作る
+  // （実測: Twitch 魚拓でカルーセル全体が overflow:hidden の祖先にクリップされ消えた）。
+  function fixCollapsedRoot() {
+    if (++rootFixRuns > 5) { return; }
+    var gp = doc.querySelector('.g-page');
+    if (!gp) { return; }
+    var kids = gp.children;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (/^(SCRIPT|STYLE|LINK|TEMPLATE|META)$/.test(k.tagName)) { continue; }
+      if (!k.getClientRects().length) { continue; }
+      if (k.getAttribute('data-gy-rootfix') === '1') { return; }
+      if (k.getBoundingClientRect().height >= 2) { return; }
+      var desc = k.querySelectorAll('*');
+      for (var j = 0; j < desc.length; j++) {
+        if (desc[j].getBoundingClientRect().height > 10) {
+          k.setAttribute('data-gy-rootfix', '1');
+          k.style.setProperty('min-height', '100vh', 'important');
+          return;
+        }
+      }
+      return;
+    }
+  }
   var backdropRuns = 0;
   function paintBackdrop() {
     var gp = doc.querySelector('.g-page');
@@ -1070,6 +1097,7 @@ const SCRIPT: &str = r##"
     dismissLoaders();
     clampVeils();
     paintBackdrop();
+    fixCollapsedRoot();
     revealFrozen();
     eagerLazy();
     // 判定は boot 直後ではなく少し置いてから。ヒーロー等を後から寸法決めする
@@ -2011,6 +2039,8 @@ mod tests {
     #[test]
     fn transparent_page_background_is_painted_from_the_last_plain_declaration() {
         assert!(SCRIPT.contains("function paintBackdrop()"), "背景の塗り直しが無い");
+        assert!(SCRIPT.contains("function fixCollapsedRoot()"), "潰れた root の矯正が無い");
+        assert!(SCRIPT.contains("fixCollapsedRoot();"), "矯正が boot で呼ばれていない");
         assert!(SCRIPT.contains("function anchorChain()"), "高さ100%連鎖の受け皿が無い");
         assert!(SCRIPT.contains("top.getAttribute('aria-hidden') === 'true'"), "aria-hidden のユーティリティ箱を潰れた先頭と誤判定しない");
         assert!(SCRIPT.contains("function fixRootFs()"), "rem 基底の補正が無い");
