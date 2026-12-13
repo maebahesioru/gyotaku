@@ -1805,3 +1805,10 @@ NY Times トップの魚拓では、上部いっぱいの購読帯（高さ270px
 （本体の波は頁の final_url、CSS の入れ子はその CSS 自身、先取りは頁の base）。取得側のみの一般則で、
 サイト名による分岐は無い。検証: 再取得で壊れた画像 81→0、目視でサムネイル正常表示。
 テスト 67/14/67 passed。
+
+#### sweep8（YouTube / Amazon / Spotify / TikTok / bilibili / NAVER / Discord / LinkedIn / CodePen / Hacker News）を横断確認
+
+新規修正なし。YouTube トップは live でもサムネイル黒（ヘッドレスへの空殻応答）＝魚拓側の崩れではない。
+Amazon は偽 ASIN で上流 502、実在 URL では正常。TikTok / Discord / LinkedIn / Hacker News は正常、
+Spotify / bilibili / NAVER は SVG ロゴ等の軽微な崩れのみで本文・レイアウトに影響なし。
+CodePen は JS 描画エディタの構造的制限。
