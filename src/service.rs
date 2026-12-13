@@ -304,9 +304,11 @@ pub async fn create_archive(state: &Arc<AppState>, raw_url: &str, mode: &str) ->
     let fetched = match state.http.get(&url, fetch::MAX_HTML).await {
         Ok(f) => f,
         Err(e) => {
+            // 5xx も含める: 実測では Amazon が素の取得だけ 503 を返し、Chrome では普通に開けた。
+            // ブラウザでも描けなければ下で元の拒否を返すので、損は遅くなるだけ。
             let refused = matches!(
                 e.downcast_ref::<fetch::Refused>().map(|r| r.status),
-                Some(401 | 403 | 429)
+                Some(401 | 403 | 429 | 500 | 502 | 503 | 504)
             );
             if refused && render::mode_label() != "off" {
                 eprintln!("[webfossil] 素の取得が拒否されたのでブラウザで取り直します: {url}");
@@ -428,7 +430,8 @@ async fn finish_capture(
         // 出てくるので、そのまま先頭から予算を切ると画像に CSS を食われる
         // （MediaWiki の load.php 型で実際に崩れた）。
         let mut queue = requests;
-        queue.sort_by_key(|r| resource_rank(r.kind));
+        // 変種 (srcset) より直接参照 (src 等) を先に取る。枠が足りない頁でも画像そのものが残る。
+        queue.sort_by_key(|r| (resource_rank(r.kind), !r.primary));
         let pending: Vec<_> = queue.into_iter().take(fetch::MAX_RESOURCES).enumerate().collect();
         // 描画の裏で先に取った分は、URL が一致すればそのまま使う（取り直さない）
         let reused = prefetched.len();
@@ -999,6 +1002,7 @@ async fn store_css(
                     sanitize::ResourceRequest {
                         url: r.url.clone(),
                         kind: ResourceKind::Media,
+                        primary: true,
                     },
                 )
             })
@@ -1108,7 +1112,7 @@ async fn prefetch_resources(
     let Ok(mut reqs) = sanitize::collect_resources_hinted(&html, &base, "") else {
         return out;
     };
-    reqs.sort_by_key(|r| resource_rank(r.kind));
+    reqs.sort_by_key(|r| (resource_rank(r.kind), !r.primary));
     let pending: Vec<_> = reqs
         .into_iter()
         .take(PREFETCH_RESOURCES)
@@ -1520,7 +1524,19 @@ fn document_theme_attrs(doc: &kuchiki::NodeRef) -> String {
             }
             let local = name.local.to_string().to_ascii_lowercase();
             if !sanitize::keeps_data_attribute(&local) {
-                continue;
+                // テーマ名に限らず、html/body の data-* 属性で値が短い識別子
+                // トークンのものも載せ直す。booking は html の data-bui-theme が
+                // CSS 変数群のスイッチになっており、whitelist 外として落とすと
+                // 変数が全部未定義になりアイコンが巨大化した（sweep5 実測）。
+                // 長文の data-gy-pop のような注釈は上限で弾く。
+                let v = value.value.trim();
+                let short_token = local.starts_with("data-")
+                    && !v.is_empty()
+                    && v.len() <= 80
+                    && !v.chars().any(|c| matches!(c, '"' | '\'' | '<' | '>' | '`') || c.is_control());
+                if !short_token {
+                    continue;
+                }
             }
             if found.iter().any(|(n, _)| *n == local) {
                 continue;

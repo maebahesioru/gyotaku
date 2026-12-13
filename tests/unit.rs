@@ -281,6 +281,25 @@ fn looks_thin_catches_list_pages_that_load_their_rows_by_script() {
     let rich = format!("<!doctype html><html><body><main>{}</main></body></html>", body);
     assert!(!webfossil::render::looks_thin(&rich), "十分に厚い静的頁を描画対象にしている");
 
+    // document.write で構造節を注入する旧式の厚い頁（<header> 無し）は描画対象。
+    // 実測: じゃらんトップは素HTMLの本文が厚く thin=false でも、地図とヘッダーが
+    // document.write 注入でしか存在せず、素HTML保存では丸ごと欠けていた。
+    let mut injected = String::from("<!doctype html><html><body><script>document.write('<div>x</div>');</script>");
+    for i in 0..90 {
+        injected.push_str(&format!("<p>サーバが返した本文その{}。読めるだけの長さがあります。</p>", i));
+    }
+    injected.push_str("</body></html>");
+    assert!(
+        webfossil::render::looks_script_driven(&injected),
+        "document.write 注入で <header> を持たない厚い頁を描画対象にしていない"
+    );
+    // <header> がある頁の広告用 document.write は描画対象にしない（二重払い回避）。
+    let with_header = injected.replacen("<body>", "<body><header>見出し</header>", 1);
+    assert!(
+        !webfossil::render::looks_script_driven(&with_header),
+        "<header> のある頁まで描画対象にしている"
+    );
+
     // 極端に小さい頁（about 級）は描いても増えないので対象外。
     let tiny = r#"<!doctype html><html><body><h1>About</h1><p>連絡先はこちらです。</p></body></html>"#;
     assert!(!webfossil::render::looks_thin(tiny), "小さい頁を描画対象にしている");
@@ -788,7 +807,7 @@ fn scope_css_keeps_page_visible_but_keeps_layout() {
     );
     let out = sanitize::scope_css(css, ".g-page");
     // body 側のブロックだけを見る（子孫の display:none は残すため）
-    let page_block = out.split(".g-page .wrap").next().unwrap_or("");
+    let page_block = out.split(".g-page > .wrap").next().unwrap_or("");
     // body の display:none は FOUC 用なので落とす
     assert!(!page_block.contains("display:none"), "{out}");
     // 本文を隠す宣言も落とす
@@ -797,7 +816,7 @@ fn scope_css_keeps_page_visible_but_keeps_layout() {
     assert!(out.contains("background:#eee"), "{out}");
     assert!(out.contains("display:flex"), "{out}");
     // 子孫の display:none は元サイトの意図なので残す
-    assert!(out.contains(".g-page .wrap{display:none}"), "{out}");
+    assert!(out.contains(".g-page > .wrap{display:none}"), "{out}");
     // content の url() は表示に影響しないので残す
     assert!(out.contains("content:url(a.png) url(b.png)"), "{out}");
 }
@@ -850,6 +869,30 @@ fn scope_css_applies_body_classes_to_the_wrapper_itself() {
     let plain = sanitize::scope_css(css, ".g-page");
     assert!(plain.contains(".g-page .srp{"), "{out}");
     assert!(!plain.contains(".g-page.srp"), "{out}");
+}
+
+#[test]
+fn scope_css_applies_root_data_attributes_to_the_wrapper_itself() {
+    // booking の `[data-bui-theme=traveller-light]{--bui_font_size:...}` は
+    // html 要素自身への規則。子孫形だけだと永遠にマッチせず変数が未定義になる。
+    // data-* は自己形を併記し、内側向けの属性セレクタではラッパーが属性を
+    // 持たないので無害。非 data-* の属性先頭は従来どおり子孫形だけ。
+    let css = concat!(
+        "[data-bui-theme=traveller-light]{--bui_font:14px}\n",
+        "[data-bui-theme=traveller-dark] .x{color:red}\n",
+        "[hidden]{display:none}\n",
+    );
+    let out = sanitize::scope_css(css, ".g-page");
+    assert!(
+        out.contains(".g-page[data-bui-theme=traveller-light], .g-page [data-bui-theme=traveller-light]"),
+        "{out}"
+    );
+    assert!(
+        out.contains(".g-page[data-bui-theme=traveller-dark] .x, .g-page [data-bui-theme=traveller-dark] .x"),
+        "{out}"
+    );
+    assert!(out.contains(".g-page [hidden]{display:none}"), "{out}");
+    assert!(!out.contains(".g-page[hidden]"), "{out}");
 }
 
 #[test]
@@ -1514,5 +1557,5 @@ fn a_page_without_html_is_still_drawn_in_the_browser() {
     assert!(src.contains("let want_render = forced"), "強制の一打ちが描画条件に入る");
     assert!(src.contains("素の取得が拒否されたのでブラウザで取り直します"), "取り直しをログに残す");
     assert!(src.contains("if let Some(err) = refusal.take()"), "描けなければ元の拒否を返す");
-    assert!(src.contains("Some(401 | 403 | 429)"), "取り直すのは拒否されたときだけ");
+    assert!(src.contains("Some(401 | 403 | 429 | 500 | 502 | 503 | 504)"), "取り直すのは拒否されたときだけ（5xx は Amazon の実測で追加）");
 }

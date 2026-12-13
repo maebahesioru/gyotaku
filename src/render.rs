@@ -112,6 +112,14 @@ pub fn looks_script_driven(html: &str) -> bool {
     if text_len < 200 {
         return true;
     }
+    // 旧式の頁はヘッダーや地図などの構造節を document.write で注入する。
+    // 素の HTML は本文が厚くても <header> を持たず、描かずに保存すると
+    // その節ごと欠ける（実測: じゃらんトップ。素HTMLに wrapper / ヘッダー /
+    // 地図の器が無く、document.write が11件）。マーカーには寄せず、
+    // 「write で組み立てるのに header 要素が無い」形で拾う。
+    if lower.contains("document.write") && !lower.contains("<header") && element_count(html) >= 60 {
+        return true;
+    }
     marker && text_len < 1200
 }
 

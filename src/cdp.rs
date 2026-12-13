@@ -1355,10 +1355,36 @@ fn log_stage_marks(report: &str) {
 }
 
 /// いま描かれている DOM を引き取る（空・大きすぎは失敗にする）。
+/// フォーカス中の入力にぶら下がる候補（検索候補など）は、取得の時点で閉じておく。
+/// 開いたまま凍結すると、配信時にスクリプトの無い頁で候補箱だけが残って見える（YouTube 実測）。
+fn dismiss_focus_ui(conn: &mut Spawned, session: &str) -> Result<()> {
+    conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": FOCUS_UI_JS, "returnByValue": true, "awaitPromise": true }),
+        Some(session),
+    )?;
+    Ok(())
+}
+
+const FOCUS_UI_JS: &str = r##"(async () => {
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+  const el = document.activeElement;
+  const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  if (el && el !== document.body) {
+    el.dispatchEvent(esc);
+    if (el.blur) { el.blur(); }
+  } else {
+    document.dispatchEvent(esc);
+  }
+  await sleep(80);
+  return "ok";
+})()"##;
 fn take_dom(conn: &mut Spawned, session: &str, label: &str, fast: bool) -> Result<String> {
     // 引き取りは 8 段（遅延画像・告知閉じ・絵の焼き付け・埋め込み枠・静止画・実行時 CSS・状態属性・タブ）＋ HTML 直列化。
     // どこが高いかは頁で変わるので、勘で定数をいじらず毎回ミリ秒で出す。
     let t0 = std::time::Instant::now();
+    // フォーカス中の入力の候補箱は開いたまま凍結されないよう、先に閉じておく。
+    dismiss_focus_ui(conn, session)?;
     // 速さ優先では頁の下まで通り抜けない（実測 2 秒）。その代わり、画面外の
     // 遅延読み込みは読まれないまま残る。
     if !fast {

@@ -831,6 +831,11 @@ const SCRIPT: &str = r##"
       var el = all[i];
       var cs = window.getComputedStyle(el);
       if (!cs || (cs.position !== 'absolute' && cs.position !== 'fixed')) { continue; }
+      // 見えない背景 (opacity 0 や負 z-index) はヒーローではない。モーダルの暗転層を
+      // ヒーローと誤認すると本文の前に画面一杯の空白が入り、画面が真っ白になる。
+      if (cs.opacity === '0') { continue; }
+      var zi = parseInt(cs.zIndex, 10);
+      if (!isNaN(zi) && zi < 0) { continue; }
       if (el.hasAttribute('data-gy-veil-clamped')) { continue; }
       var r = el.getBoundingClientRect();
       if (r.width < vw * 0.85 || r.height < vh * 0.6 || r.height > vh * 1.2) { continue; }
@@ -945,8 +950,11 @@ const SCRIPT: &str = r##"
         var imp = r.style.getPropertyPriority('font-size') === 'important';
         // 勝者は var() 等も含めて追う（数値でない勝者は後段でカスケードに任せる）。
         if (imp || !winnerImp) { winner = t; winnerImp = imp; }
-        // 基底候補は最初に現れた % / px（html 由来は body 由来より前に置かれる慣行）
-        if (u && cand === null && (u.unit === '%' || u.unit === 'px')) {
+        // 基底候補はセレクタ単独が正確に .g-page の規則の % / px だけから取る。
+        // reset のリスト規則（.g-page abbr,...,.g-page{font-size:100%}）を候補にすると
+        // 100% が 16px=rootBefore になり早期 return して、html=62.5% の頁で
+        // ルート基底が直らない（Yahoo 実測: wrapper 1581px、sweep3）。
+        if (u && cand === null && (u.unit === '%' || u.unit === 'px') && r.selectorText.trim() === '.g-page') {
           cand = u.unit === '%' ? (u.num * rootBefore / 100) : u.num; candText = t;
         }
       }
@@ -976,28 +984,76 @@ const SCRIPT: &str = r##"
     if (!gp || gp.getAttribute('data-gy-anchor') === '1') { return; }
     if (!(gp.getBoundingClientRect().height >= 100)) { return; }
     var top = gp.firstElementChild;
-    while (top && (top.tagName === 'LINK' || top.tagName === 'STYLE' || top.tagName === 'SCRIPT')) { top = top.nextElementSibling; }
+    // aria-hidden のユーティリティ箱（スキップリンク等）は本文の先頭ではない。
+    // 正当に 0 高さのこの箱を「潰れた先頭」と誤判定して画面高へピン留めすると、
+    // 本文全体が画面外へ押し出されて真っ白になる（実測: Airbnb の site-skip-links）。
+    while (top && (top.tagName === 'LINK' || top.tagName === 'STYLE' || top.tagName === 'SCRIPT' || top.getAttribute('aria-hidden') === 'true')) { top = top.nextElementSibling; }
     if (!top || top.offsetHeight !== 0) { return; }
     // 絶対配置の子を包むだけの 0 高さの器（凍結ヒーロー枠など）は潰れではない。
     // 器の scrollHeight に中身の高さが残るため、その頁はここで除外する。
     // 高さ100%の連鎖が潰れた頁は、先頭要素の scrollHeight も 0 のまま深層だけが溢れる。
     if (top.scrollHeight !== 0) { return; }
+    // 絶対配置の子だけを持つ器（フォーカス時のみ現れるスキップリンク等）は、
+    // 正当に高さ 0 の要素であり潰れではない。フロー内の子孫に中身がある時だけ数える
+    // （実測: NHK の .blockSkip。絶対配置の <a> を中身と数えて頁全体の高さを焼き付けた）。
     var all = top.querySelectorAll('*'), i, hasContent = false;
-    for (i = 0; i < all.length; i++) { if (all[i].offsetHeight > 0 || all[i].scrollHeight > 0) { hasContent = true; break; } }
+    for (i = 0; i < all.length; i++) {
+      var cs = window.getComputedStyle(all[i]);
+      if (cs && (cs.position === 'absolute' || cs.position === 'fixed')) { continue; }
+      if (all[i].offsetHeight > 0 || all[i].scrollHeight > 0) { hasContent = true; break; }
+    }
     if (!hasContent) { return; }
     gp.style.setProperty('height', '100%', 'important');
     // .g-page が flex の頁では、先頭要素は flex item になって % の高さが
     // 解決できず 0 に潰れる。実高さ px でピン留めし、窓の追従は resize で。
-    var pinTop = function () { top.style.setProperty('height', Math.round(gp.getBoundingClientRect().height) + 'px', 'important'); };
+    // 測る高さは先頭要素自身の現在の高さを除いた残り（ピン留め済みの高さを
+    // 再度読み込むと resize のたびに育ってしまう）。
+    var pinTop = function () { top.style.setProperty('height', Math.round(gp.getBoundingClientRect().height - top.getBoundingClientRect().height) + 'px', 'important'); };
     pinTop();
     window.addEventListener('resize', pinTop);
     gp.setAttribute('data-gy-anchor', '1');
+  }
+  // 取得の瞬間に凍結した出現アニメーションの初期状態（inline opacity:0）は、
+  // 配信時に JS が死んでいるため永遠にそのままになる（実測: GitHub ヒーロー
+  // Intro__content inline opacity:0。規則側に opacity は無く animationName も none）。
+  // フロー内・可視・矩形あり・文字かメディアを持つ器だけを戻す。正当に隠れた
+  // 要素は visibility:hidden か absolute/fixed のことが多く、条件で外れる。
+  var revealRuns = 0;
+  function revealFrozen() {
+    revealRuns++;
+    if (revealRuns > 8) { return; }
+    var all = doc.querySelectorAll('.g-page *');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!el.style || el.hasAttribute('data-gy-revealed')) { continue; }
+      var cs = window.getComputedStyle(el);
+      if (!cs || cs.opacity !== '0' || cs.visibility !== 'visible' || cs.display === 'none') { continue; }
+      if (cs.position === 'absolute' || cs.position === 'fixed') { continue; }
+      var r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 20) { continue; }
+      var txt = (el.innerText || '').trim();
+      var media = el.querySelector('img,video,canvas,picture,[role="img"]');
+      if (!txt && !media) { continue; }
+      el.setAttribute('data-gy-revealed', '1');
+      el.style.setProperty('opacity', '1', 'important');
+    }
+  }
+  // 配信側では遅延読込が発火しないまま未読込の img が残る頁がある（実測: TVer。
+  // 素材は保存済みで complete=false・naturalWidth=0 のまま）。素材は同一サーバの
+  // ローカル配信なので、未読込の lazy 画像は eager に倒して読ませる。
+  function eagerLazy() {
+    var imgs = doc.querySelectorAll('.g-page img[loading="lazy"]');
+    for (var i = 0; i < imgs.length; i++) {
+      if (!imgs[i].complete) { imgs[i].setAttribute('loading', 'eager'); }
+    }
   }
   function boot() {
     fixRootFs();
     dismissLoaders();
     clampVeils();
     paintBackdrop();
+    revealFrozen();
+    eagerLazy();
     // 判定は boot 直後ではなく少し置いてから。ヒーロー等を後から寸法決めする
     // 処理（seatHeroes 等）より先に測ると、一時的な 0 高さを潰れと誤判定する。
     setTimeout(anchorChain, 600);
@@ -1910,9 +1966,13 @@ mod tests {
     fn transparent_page_background_is_painted_from_the_last_plain_declaration() {
         assert!(SCRIPT.contains("function paintBackdrop()"), "背景の塗り直しが無い");
         assert!(SCRIPT.contains("function anchorChain()"), "高さ100%連鎖の受け皿が無い");
+        assert!(SCRIPT.contains("top.getAttribute('aria-hidden') === 'true'"), "aria-hidden のユーティリティ箱を潰れた先頭と誤判定しない");
         assert!(SCRIPT.contains("function fixRootFs()"), "rem 基底の補正が無い");
         assert!(SCRIPT.contains("data-gy-rootfs"), "rem 基底の補正に目印が無い");
         assert!(SCRIPT.contains("data-gy-bgfix"), "塗り直し済みの印が無い");
+        assert!(SCRIPT.contains("function revealFrozen()"), "凍結した opacity:0 の戻しが無い");
+        assert!(SCRIPT.contains("data-gy-revealed"), "凍結戻しの目印が無い");
+        assert!(SCRIPT.contains("function eagerLazy()"), "配信時の lazy 倒しが無い");
         assert!(
             SCRIPT.contains("r.style.getPropertyPriority(p) !== 'important'"),
             "!important な宣言を解決元にすると無効化された値を拾う"
@@ -2057,6 +2117,7 @@ mod tests {
         assert!(SCRIPT.contains("window.__gyMap"), "地図の操作が仕込まれていない");
         assert!(SCRIPT.contains("dismissLoaders"), "読み込み中の覆いの残骸を配信時に外す");
         assert!(SCRIPT.contains("seatHeroes"), "全画面ヒーローに重なる次節を下へ逃がす");
+        assert!(SCRIPT.contains("cs.opacity === '0'"), "透明な背景をヒーローと誤認しない");
         assert!(SCRIPT.contains("clampVeils"), "頁全体に広がった覆いを1画面分へ戻す");
         assert!(SCRIPT.contains("data-gy-veil-clamped"), "戻した覆いをヒーローと誤認しない");
         assert!(SCRIPT.contains("data-gy-hero-seat"), "入れた空白を二度数えない");

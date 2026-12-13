@@ -1715,3 +1715,44 @@ Twitch の魚拓 http://127.0.0.1:8099/a/jcUngrG83GOseulsPrYGkg では UI 全体
 配信側ブリッジ（viewer.rs の fixRootFs）は、保存 CSS の正確に .g-page の font-size 宣言から基底候補（% / px）を拾い、documentElement へ !important で当てる。勝者の単位で .g-page を守る: % 勝者は基底そのものなら変更前の実サイズを、body 由来なら基底比で再計算してピン留めする。em 勝者は基底×係数。rem / var() 勝者は基底変更でカスケード再計算されるため触らない（Twitch の勝者は var(--font-size-base) で、基底を 10px に付け替えただけで 14px に戻った）。
 
 CSSOM 走査では CSSStyleRule の cssRules（ネスト用・空でも真）を再帰と本体処理に分ける必要がある（本体を処理せず素通りする実測あり）。基底候補が無く従来と同値の頁では何もしない。実測では Twitch の魚拓が html 10px / .g-page 14px / rem 10px（修正前は 16px / 22.4px / 16px）になり、entry.uuum.jp の魚拓では発火せず 16px のままだった。
+
+#### 先頭の aria-hidden 箱は本文の先頭扱いしない（anchorChain）
+
+配信側ブリッジの anchorChain は、.g-page の先頭の描画要素が 0 高さで子孫に高さがある要素を含めば「高さ 100% 連鎖で潰れた先頭」と判定し、.g-page の高さを !important でピン留めする。Airbnb の魚拓では先頭が `<div aria-hidden="true" id="site-skip-links">`（スクリーンリーダー向けスキップリンクを抱える、正当に 0 高さのユーティリティ箱）で、この述語に誤って一致した。結果、本文全体が画面高 813px 分だけ下へ押し出されて真っ白表示になった（保存 HTML に inline style は無く、付与は配信時 JS）。修正は、先頭探索のスキップ条件（LINK/STYLE/SCRIPT）に aria-hidden="true" を同格で加えること。aria-hidden の箱は本文の先頭ではない。実測では先頭 DIV が rect 高さ 0・inline style 無しに戻り、ヘッダーが y=0 から始まることを probe で確認し、上部帯の非白画素も 48/120 点まで回復した。テスト 63/14/66 passed、再起動後 HEALTH 200。対象: http://127.0.0.1:8099/a/Vk92avI18uBFmBmbmKAq1w
+
+#### 素の取得が 5xx で拒否された頁も、ブラウザで取り直す
+
+Amazon.co.jp の検索結果は、素の HTTP クライアント（reqwest）への応答だけが HTTP 503 で即拒否され、魚拓が 502 fetch_failed になった（0.19 秒で失敗）。同じ URL をヘッドレス Chrome で開くと普通に描画できることを実測で確認した。既存の「拒否されたらブラウザで取り直す」フォールバック（src/service.rs の create_archive）は 401 / 403 / 429 しか対象にしておらず、503 は素通りしていた。対象に 500 / 502 / 503 / 504 を加えた。ブラウザでも描けなければ従来どおり元の拒否を返すので、損は遅くなるだけ。実測では Amazon 検索（ワイレスイヤホン）が 201 で保存でき、タイトル「Amazon.co.jp : ワイレスイヤホン」・素材 505 点・3.28 MB、魚拓側でも商品一覧と画像が揃って表示された。テスト 63/14/66 passed。対象: http://127.0.0.1:8099/a/YKx4FK8CbsLAH5w8oMl31Q
+
+#### sweep3 の3件（YouTube 候補凍結・Yahoo 幅膨張・Spotify 本文消滅）を直す
+
+YouTube の検索結果では、検索候補の箱（role=listbox）が開いたまま凍結されていた。フォーカス中の入力にぶら下がる候補は、取得の時点で閉じておくのが正しい。take_dom の冒頭で Escape の keydown を送って blur する dismiss_focus_ui を足した。取り直した魚拓では候補箱は hidden・display:none の閉じた状態で保存され、画面にも候補は出ていない。
+
+Yahoo! JAPAN では #wrapper が 990px 固定のはずが 1581px に膨張していた。ライブは html の font-size が 62.5%（=10px）で、70.6em の幅規則が 990px になる。配信時に .g-page へスコープされた html と body の規則が競合し、1.4rem が勝って 22.4px になるのが芯で、fixRootFs（viewer.rs）はルートを 10px に当て直して再計算させる仕掛けだが、基底候補の選択が reset.cc の font-size:100% を先に拾って 16px のまま早期 return していた。候補はセレクタ単独が正確に .g-page の規則からのみ取るよう限定した。取り直した魚拓では html=10px・.g-page=14px・#wrapper=990px になり、左カラムも元に戻った。
+
+Spotify では本文（人気の楽曲など）を包む器が display:none になって中央が空いていた。ライブ CSS の `body>div:not([id],[class]){display:none}` は body 直下の要素だけを隠す規則だが、scope_selector がルート剥がし後に直後の子結合子を落として `.g-page div:not([id],[class])` にワイド化していた。剥がし時に結合子（> + ~）を保持するよう直した。取り直した魚拓では人気の楽曲・人気のアーティストが表示された。テスト 63/14/66 passed。
+
+対象: http://127.0.0.1:8099/a/vHRN66MvmS59sXlYeG98Lg ・ http://127.0.0.1:8099/a/oFqmrSVh3QA66mFXq7rsPA ・ http://127.0.0.1:8099/a/-I_i17_F0z29IAR3s9Md5w
+
+#### sweep4（NHK・GitHub・TVer・じゃらん）を直す
+
+NHK のトップでは、本文の先頭扱いで高さをピン留めする anchorChain が、絶対配置のスキップリンクを本文と数えていた。in-flow の子孫だけを数えるよう限定し、pinTop は上で並ぶ帯の高さを差し引いて自己膨張を止めた。取り直した魚拓では先頭が高さ 0 にならず、本文が上から始まる。
+
+GitHub のヒーローは、出現アニメーションの開始状態（opacity:0）が凍結されていた。配信側の revealFrozen は、画面に出ている in-flow 要素のうち中身のあるものだけ opacity:1 を !important で当てる（再入ガード付き）。取り直した魚拓ではヒーロー文が表示される。
+
+TVer では遅延読み込みのまま止まった画像が空白になっていた。配信側の eagerLazy は、読み込み完了していない遅延画像を eager へ切り替える。実測では可視画像 46 件の未完了が 0 件になった。
+
+じゃらんのトップは、素の HTML が厚い（可視テキスト 86,680 字）ため描画判定が全て false で、JS 注入でしか存在しないヘッダー・地図・ホテル一覧が欠けたまま保存されていた。document.write を使い、<header> を持たない頁はスクリプト駆動と判定する一般則を looks_script_driven に足した（要素数 60 以上が条件）。取り直した魚拓ではじゃらんロゴと緑のヘッダー、ホテル一覧が描画され、ライブと一致した（地図画像の表示サイズ 0・エリア 45 件もライブ側と同値で、地域タブで切り替わる仕様どおり）。テスト 63/14/66 passed。
+
+対象: http://127.0.0.1:8099/a/CW5h3ZUihW1oH3EYBuJCtw ・ http://127.0.0.1:8099/a/GVXj4jhgv3ko7TcgN4_Mrg ・ http://127.0.0.1:8099/a/rttDmwYAIPGu0npBsCJf_Q ・ http://127.0.0.1:8099/a/TfHj7aQjz8_YRT35xW9p_A
+
+#### sweep5（booking.com のテーマ変数・The Verge の画像取りこぼし）を直す
+
+booking.com では、根要素の data-bui-theme 属性が消毒で落ち、CSS 変数 --bui-* が解決できずテーマが崩れていた。属性だけで始まる先頭コンパウンド（[data-bui-theme=light] 形式）は、スコープ時に自己形へ書き換えても元の属性を参照して壊れるため、元の属性名で判定する形に直した。あわせて、html/body の data-* のうち値が短い識別子トークンのものは、配信時のラッパー要素へ載せ直すよう service 側に足した。取り直した魚拓ではテーマが解決され、ライブと一致した。
+
+対象: http://127.0.0.1:8099/a/kwXRgspTV35tf1ae5Cxeww
+
+The Verge では画像の src ごと消えていた。原因は素材予算の食い潰しだった。ユニーク URL は 1,936 件あり（srcset の各幅の変種を含む）、512 件の枠を「種類の順 → URL の辞書順」で切ると、変種が枠を食い、肝心の src 本体（ヒーロー画像はソート 1,090 番目）が枠の外に出ていた。ResourceRequest に primary フラグを足し、sanitize 側では srcset 変種だけを非 primary、直接参照される URL（img src・link・script・CSS 参照など）を primary として収集し、取得順を「種類 → primary 優先」に変えた。枠に収まらなかった変種は間引きに任せ、src 本体は残る。取り直した魚拓では img 283 件すべてに src が付き（修正前は 282 件中 99 件）、全件が実際に読み込まれることを確認した。テスト 63/14/67 passed。
+
+対象: http://127.0.0.1:8099/a/UGiwclL9TLX59NDZ7XUeKA
+

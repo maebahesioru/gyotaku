@@ -38,6 +38,18 @@ pub enum ResourceKind {
 pub struct ResourceRequest {
     pub url: Url,
     pub kind: ResourceKind,
+    /// 直接表示に要る URL (img の src・link・script・CSS 参照) は true、
+    /// srcset の変種だけは false。素材数の上限がある頁では、変種が枠を食って
+    /// 本来の画像 (src) まで消えてしまうため、先に primary を全件取る。
+    pub primary: bool,
+}
+
+/// 収集キュー。値の bool は primary (src 等の直接参照) かどうか。
+type Queue = BTreeMap<String, (ResourceKind, bool)>;
+
+fn qi(queue: &mut Queue, url: String, kind: ResourceKind, primary: bool) {
+    let e = queue.entry(url).or_insert((kind, primary));
+    e.1 = e.1 || primary;
 }
 
 pub struct Prepared {
@@ -486,7 +498,7 @@ pub fn prepare_hinted(html: &str, document_url: &Url, media_hint: &str) -> Resul
         .filter(|s| !s.is_empty() && s.len() <= 35)
         .unwrap_or_else(|| "ja".to_string());
 
-    let mut queue: BTreeMap<String, ResourceKind> = BTreeMap::new();
+    let mut queue: Queue = BTreeMap::new();
     // src の無い video を救うための候補（元 HTML のスクリプト内に URL が残っている）。
     let embedded = embedded_candidates(html, media_hint);
     let mut embedded_used: Vec<String> = Vec::new();
@@ -520,7 +532,7 @@ pub fn prepare_hinted(html: &str, document_url: &Url, media_hint: &str) -> Resul
 
     let resources = queue
         .into_iter()
-        .filter_map(|(s, kind)| Url::parse(&s).ok().map(|url| ResourceRequest { url, kind }))
+        .filter_map(|(s, (kind, primary))| Url::parse(&s).ok().map(|url| ResourceRequest { url, kind, primary }))
         .collect();
 
     Ok(Prepared {
@@ -570,7 +582,7 @@ fn handle_link(
     node: &NodeRef,
     el: &ElementData,
     base: &Url,
-    queue: &mut BTreeMap<String, ResourceKind>,
+    queue: &mut Queue,
 ) {
     let rel = el
         .attributes
@@ -601,7 +613,7 @@ fn handle_link(
             } else {
                 ResourceKind::Image
             };
-            queue.insert(u.to_string(), kind);
+            qi(queue, u.to_string(), kind, true);
             set_attr(el, "href", u.as_str());
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
@@ -648,7 +660,7 @@ fn join_srcset(pairs: &[(Url, String)]) -> String {
         .join(", ")
 }
 
-fn handle_img(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, ResourceKind>) {
+fn handle_img(el: &ElementData, base: &Url, queue: &mut Queue) {
     let srcset_raw = el
         .attributes
         .borrow()
@@ -700,12 +712,13 @@ fn handle_img(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, Resourc
     set_attr(el, "loading", "lazy");
     set_attr(el, "decoding", "async");
     set_attr(el, "referrerpolicy", "no-referrer");
+    // srcset の変種は後回し (primary=false)。枠が足りない頁では変種より src を優先する。
     for (u, _) in &srcset {
-        queue.insert(u.to_string(), ResourceKind::Image);
+        qi(queue, u.to_string(), ResourceKind::Image, false);
     }
     match candidate {
         Some(u) => {
-            queue.insert(u.to_string(), ResourceKind::Image);
+            qi(queue, u.to_string(), ResourceKind::Image, true);
             set_attr(el, "src", u.as_str());
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
@@ -723,7 +736,7 @@ fn handle_img(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, Resourc
 /// 背景画像が外部 URL のまま残り、CSP の `font-src 'self'` / `img-src 'self'` に
 /// 阻まれて読めなくなる（実測: one.google.com の魚拓で Material Icons の `check` が
 /// そのまま文字として表示され、Google One のロゴが消えた）。
-fn handle_style(node: &NodeRef, base: &Url, queue: &mut BTreeMap<String, ResourceKind>) {
+fn handle_style(node: &NodeRef, base: &Url, queue: &mut Queue) {
     let mut css = String::new();
     for child in node.children() {
         if let NodeData::Text(t) = child.data() {
@@ -741,7 +754,7 @@ fn handle_style(node: &NodeRef, base: &Url, queue: &mut BTreeMap<String, Resourc
         } else {
             ResourceKind::Image
         };
-        queue.insert(r.url.to_string(), kind);
+        qi(queue, r.url.to_string(), kind, true);
     }
 }
 
@@ -754,7 +767,7 @@ fn handle_style(node: &NodeRef, base: &Url, queue: &mut BTreeMap<String, Resourc
 ///
 /// 元の文字列は `data-gyotaku-style` に退避し、素材を保存できた後に
 /// `service::apply_rewrites` が `/r/{hash}` へ差し替える。
-fn handle_inline_style(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, ResourceKind>) {
+fn handle_inline_style(el: &ElementData, base: &Url, queue: &mut Queue) {
     let style = el
         .attributes
         .borrow()
@@ -774,7 +787,7 @@ fn handle_inline_style(el: &ElementData, base: &Url, queue: &mut BTreeMap<String
         } else {
             ResourceKind::Image
         };
-        queue.insert(r.url.to_string(), kind);
+        qi(queue, r.url.to_string(), kind, true);
     }
     set_attr(el, "data-gyotaku-style", &style);
 }
@@ -792,7 +805,7 @@ fn handle_script(
     node: &NodeRef,
     el: &ElementData,
     base: &Url,
-    queue: &mut BTreeMap<String, ResourceKind>,
+    queue: &mut Queue,
 ) {
     let src = el
         .attributes
@@ -807,7 +820,7 @@ fn handle_script(
     set_attr(el, "type", "application/x-gyotaku-inert");
     match src.as_deref().and_then(|c| absolutize(base, c)) {
         Some(u) => {
-            queue.insert(u.to_string(), ResourceKind::Script);
+            qi(queue, u.to_string(), ResourceKind::Script, true);
             set_attr(el, "src", u.as_str());
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
@@ -828,7 +841,7 @@ fn handle_media(
     node: &NodeRef,
     el: &ElementData,
     base: &Url,
-    queue: &mut BTreeMap<String, ResourceKind>,
+    queue: &mut Queue,
     embedded: &[String],
     embedded_used: &mut Vec<String>,
 ) {
@@ -886,14 +899,14 @@ fn handle_media(
         });
     match resolved {
         Some(u) => {
-            queue.insert(u.to_string(), ResourceKind::Media);
+            qi(queue, u.to_string(), ResourceKind::Media, true);
             set_attr(el, "src", u.as_str());
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
         None => remove_attr(el, "src"),
     }
     if let Some(u) = poster.as_deref().and_then(|c| absolutize(base, c)) {
-        queue.insert(u.to_string(), ResourceKind::Image);
+        qi(queue, u.to_string(), ResourceKind::Image, true);
         set_attr(el, "poster", u.as_str());
         set_attr(el, "data-gyotaku-poster", u.as_str());
     }
@@ -903,7 +916,7 @@ fn handle_source(
     node: &NodeRef,
     el: &ElementData,
     base: &Url,
-    queue: &mut BTreeMap<String, ResourceKind>,
+    queue: &mut Queue,
 ) {
     let parent = node
         .parent()
@@ -943,7 +956,7 @@ fn handle_source(
     clean_attributes(el);
     if in_picture && !srcset.is_empty() {
         for (u, _) in &srcset {
-            queue.insert(u.to_string(), kind);
+            qi(queue, u.to_string(), kind, true);
         }
         let joined = join_srcset(&srcset);
         set_attr(el, "srcset", &joined);
@@ -952,7 +965,7 @@ fn handle_source(
     }
     match candidate {
         Some(u) => {
-            queue.insert(u.to_string(), kind);
+            qi(queue, u.to_string(), kind, true);
             if in_picture {
                 set_attr(el, "srcset", u.as_str());
             } else {
@@ -974,7 +987,7 @@ fn handle_track(
     node: &NodeRef,
     el: &ElementData,
     base: &Url,
-    queue: &mut BTreeMap<String, ResourceKind>,
+    queue: &mut Queue,
 ) {
     let src = el
         .attributes
@@ -985,14 +998,14 @@ fn handle_track(
     clean_attributes(el);
     match src.as_deref().and_then(|c| absolutize(base, c)) {
         Some(u) => {
-            queue.insert(u.to_string(), ResourceKind::Media);
+            qi(queue, u.to_string(), ResourceKind::Media, true);
             set_attr(el, "src", u.as_str());
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
         None => node.detach(),
     }
 }
-fn handle_anchor(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, ResourceKind>) {
+fn handle_anchor(el: &ElementData, base: &Url, queue: &mut Queue) {
     let (href, preview) = {
         let attrs = el.attributes.borrow();
         let href = attrs
@@ -1020,7 +1033,7 @@ fn handle_anchor(el: &ElementData, base: &Url, queue: &mut BTreeMap<String, Reso
     // src も素材として棚卸しし、後で子の img に配る。
     match preview.as_deref().and_then(|c| absolutize(base, c)) {
         Some(u) => {
-            queue.insert(u.to_string(), ResourceKind::Image);
+            qi(queue, u.to_string(), ResourceKind::Image, true);
             set_attr(el, "data-gyotaku-src", u.as_str());
         }
         None => remove_attr(el, "src"),
@@ -2099,6 +2112,10 @@ fn scope_selector(sel: &str, scope: &str, classes: &[String]) -> String {
     // 前提で残す。落とすと同じサイトの別レイアウト用規則が全部マッチして崩れる。
     let mut prefix = String::from(scope);
     let mut replaced = false;
+    // ルート要素の直後の結合子は落とさない。`body>div` の `>` を子孫に落とすと
+    // マッチ範囲が広がり、Spotify の `body>div:not([id],[class]){display:none}`
+    // （body 直下の空 div だけを隠す規則）が本文の器まで隠してしまう（sweep3 実測）。
+    let mut joiner = " ";
     loop {
         if rest.is_empty() {
             break;
@@ -2123,8 +2140,15 @@ fn scope_selector(sel: &str, scope: &str, classes: &[String]) -> String {
         let (qual, tail) = split_compound(&rest[n..]);
         prefix.push_str(&qual);
         let mut next = tail.trim_start().to_string();
-        if next.starts_with(['>', '+', '~']) {
-            next = next[1..].trim_start().to_string();
+        if let Some(c) = next.chars().next() {
+            if matches!(c, '>' | '+' | '~') {
+                joiner = match c {
+                    '>' => " > ",
+                    '+' => " + ",
+                    _ => " ~ ",
+                };
+                next = next[c.len_utf8()..].trim_start().to_string();
+            }
         }
         replaced = true;
         rest = next;
@@ -2147,7 +2171,7 @@ fn scope_selector(sel: &str, scope: &str, classes: &[String]) -> String {
     if rest.is_empty() {
         prefix
     } else {
-        format!("{prefix} {rest}")
+        format!("{prefix}{joiner}{rest}")
     }
 }
 
@@ -2155,6 +2179,36 @@ fn scope_selector(sel: &str, scope: &str, classes: &[String]) -> String {
 /// `.srp .x` → `.g-page.srp .x`。`classes` に無いクラスは対象外（巨大 CSS で
 /// セレクタが倍増するのを防ぐ）。
 fn self_form_selector(sel: &str, scope: &str, classes: &[String]) -> Option<String> {
+    // 属性だけで始まる先頭コンパウンド `[data-bui-theme=light]{...}` は、元の
+    // html 要素自身への宣言だった。これを子孫形だけにするとラッパー配下のどの
+    // 要素にも属性が無くて永遠にマッチせず、CSS 変数が未定義のまま残る（booking
+    // の --bui_font_* で実測・アイコンが巨大化した）。data-* だけを自己形にも
+    // 当てる: ラッパーがその属性を持つ時だけマッチするので、内側向けの規則では
+    // 無害で、html/body の属性をラッパーへ移した頁でのみ効く。
+    if sel.starts_with('[') {
+        let (compound, tail) = split_compound(sel);
+        let mut found = false;
+        let mut rest = compound.as_str();
+        while let Some(open) = rest.find('[') {
+            let inner = &rest[open + 1..];
+            let name_end = inner
+                .find(|c: char| c.is_whitespace() || matches!(c, '=' | '~' | '|' | '^' | '$' | '*' | ']'))
+                .unwrap_or(inner.len());
+            let name = inner[..name_end].trim().to_ascii_lowercase();
+            if !name.starts_with("data-") || name.len() <= 5 {
+                return None;
+            }
+            found = true;
+            rest = match inner.find(']') {
+                Some(close) => &inner[close + 1..],
+                None => return None,
+            };
+        }
+        if !found {
+            return None;
+        }
+        return Some(format!("{scope}{compound}{tail}"));
+    }
     if !sel.starts_with('.') {
         return None;
     }
