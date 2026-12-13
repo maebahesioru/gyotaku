@@ -1762,3 +1762,10 @@ Medium トップの魚拓では、プライバシーバナー（Ketch）の根�
 
 対象: http://127.0.0.1:8099/a/rTbuKCG2RQeI5vE5cvQFCg
 
+
+#### sweep6（zenn.dev の右半分を覆うグレーの膜）を直す
+
+zenn.dev トップの魚拓では、右側だけがグレーの膜で覆われていた。膜の正体は ReactModal の backdrop（.nT4c5a_overlayBase）で、fixed・半透明（rgba(36,45,51,0.25)）・幅420px・高さ8876px。中身のログイン dialog（ReactModal__Content）はその中央（y=4337）に置かれて画面外にある。配信側 viewer の clampVeils は「幅が画面の9割以上」の覆いだけを1画面分へ戻すため、この狭い帯は素通りしていた。clampVeils に狭い帯の分岐を追加した（幅200px以上・画面幅の9割未満・高さ2画面超・半透明度0.6以下）。この帯は中身ごと残骸なので操作子・テキストの有無で弾かず display:none で隠す（広い方の覆いは従来どおり）。既存魚拓のまま直ることを実測した。テスト 63/14/67 passed。
+
+対象: http://127.0.0.1:8099/a/Dj6TnuV94k7eCI_YCesYBw
+

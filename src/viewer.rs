@@ -800,17 +800,25 @@ const SCRIPT: &str = r##"
       cs = window.getComputedStyle(el);
       if (!cs || (cs.position !== 'absolute' && cs.position !== 'fixed')) { continue; }
       r = el.getBoundingClientRect();
-      if (r.width < vw * 0.9 || r.height <= vh * 1.5) { continue; }
-      if (r.top + window.scrollY > vh * 0.5) { continue; }
+      // 狭いが頁より高い fixed の帯（モーダルの backdrop 残骸など）も覆いとして扱う。
+      var narrowVeil = r.width >= 200 && r.width < vw * 0.9 && r.height > vh * 2;
+      if (!narrowVeil && (r.width < vw * 0.9 || r.height <= vh * 1.5)) { continue; }
+      if (!narrowVeil && r.top + window.scrollY > vh * 0.5) { continue; }
       m = /rgba\(([^)]+)\)/.exec(cs.backgroundColor || '');
       if (!m) { continue; }
       a = parseFloat(m[1].split(',')[3]);
       if (!(a > 0.02 && a < 0.97)) { continue; }
-      if (el.querySelector('a,button,input,select,textarea,form,img,video,iframe,[role="button"]')) { continue; }
-      if ((el.innerText || '').trim().length > 40) { continue; }
+      if (narrowVeil && a > 0.6) { continue; }
+      // 高さが画面2倍超の fixed 帯は中身ごと残骸（モーダル画面が画面外に置かれたまま）なので、狭い帯では操作子・テキストの有無で弾かない。
+      if (!narrowVeil && el.querySelector('a,button,input,select,textarea,form,img,video,iframe,[role="button"]')) { continue; }
+      if (!narrowVeil && (el.innerText || '').trim().length > 40) { continue; }
       el.setAttribute('data-gy-veil-clamped', '1');
-      el.style.setProperty('height', vh + 'px', 'important');
-      el.style.setProperty('bottom', 'auto', 'important');
+      if (narrowVeil) {
+        el.style.setProperty('display', 'none', 'important');
+      } else {
+        el.style.setProperty('height', vh + 'px', 'important');
+        el.style.setProperty('bottom', 'auto', 'important');
+      }
     }
   }
   // 全画面ヒーローに次節が食い込む残骸。
