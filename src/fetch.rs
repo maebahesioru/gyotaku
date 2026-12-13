@@ -139,8 +139,13 @@ impl HttpClient {
 
     /// Fetch with manual redirects. Every hop is re-resolved and re-checked so a
     /// public host cannot bounce us into the private network.
-    pub async fn get(&self, url: &Url, limit: usize) -> Result<Fetched> {
-        self.get_inner(url, limit, None).await
+    pub async fn get(
+        &self,
+        url: &Url,
+        limit: usize,
+        referer: Option<&str>,
+    ) -> Result<Fetched> {
+        self.get_inner(url, limit, None, referer).await
     }
 
     /// 素材取得用。ボランティア拡張が渡した cookie を、この取得の間だけ使う。
@@ -150,8 +155,9 @@ impl HttpClient {
         url: &Url,
         limit: usize,
         cookies: &[CookiePair],
+        referer: Option<&str>,
     ) -> Result<Fetched> {
-        self.get_inner(url, limit, Some(cookies)).await
+        self.get_inner(url, limit, Some(cookies), referer).await
     }
 
     async fn get_inner(
@@ -159,10 +165,11 @@ impl HttpClient {
         url: &Url,
         limit: usize,
         cookies: Option<&[CookiePair]>,
+        referer: Option<&str>,
     ) -> Result<Fetched> {
         let mut current = url.clone();
         for hop in 0..=MAX_REDIRECTS {
-            let once = self.once(&current, limit, cookies).await?;
+            let once = self.once(&current, limit, cookies, referer).await?;
             if once.status.is_redirection() {
                 if hop == MAX_REDIRECTS {
                     bail!("too many redirects");
@@ -197,6 +204,7 @@ impl HttpClient {
         url: &Url,
         limit: usize,
         cookies: Option<&[CookiePair]>,
+        referer: Option<&str>,
     ) -> Result<Once> {
         validate_url(url)?;
         let host = url.host_str().context("missing host")?.to_string();
@@ -215,6 +223,11 @@ impl HttpClient {
             if let Some(value) = cookie_header(url, cookies) {
                 req = req.header(reqwest::header::COOKIE, value);
             }
+        }
+        // サブリソース取得では埋め込み元の頁を Referer に付けるのがブラウザの標準挙動。
+        // Referer 無しの取得を 403 で弾く画像 CDN（i.pximg.net 等）でも素材が入るよう、常時付ける。
+        if let Some(value) = referer {
+            req = req.header(reqwest::header::REFERER, value);
         }
         let resp = req
             .send()

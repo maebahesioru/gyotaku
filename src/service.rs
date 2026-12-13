@@ -301,7 +301,7 @@ pub async fn create_archive(state: &Arc<AppState>, raw_url: &str, mode: &str) ->
     // その場合は中身が空のままブラウザに取りに行かせ、描画後の DOM を本文にする。
     // 描けない構成（描画 off・Chrome 不在）や描画失敗なら、元の拒否をそのまま返す。
     let mut refusal: Option<anyhow::Error> = None;
-    let fetched = match state.http.get(&url, fetch::MAX_HTML).await {
+    let fetched = match state.http.get(&url, fetch::MAX_HTML, None).await {
         Ok(f) => f,
         Err(e) => {
             // 5xx も含める: 実測では Amazon が素の取得だけ 503 を返し、Chrome では普通に開けた。
@@ -437,7 +437,7 @@ async fn finish_capture(
         let reused = prefetched.len();
         let mut prefetched = prefetched;
         let t_wave = Instant::now();
-        let done = fetch_all_cached(state, pending, &mut prefetched, cookies.as_deref()).await;
+        let done = fetch_all_cached(state, pending, &mut prefetched, cookies.as_deref(), Some(final_url.as_str())).await;
         let ms_wave = t_wave.elapsed().as_millis() as u64;
         // CSS は中の url()/@import も素材なので後段で処理する（深さ2まで）
         let mut css_jobs: Vec<(Url, Vec<u8>, String)> = Vec::new();
@@ -1007,7 +1007,7 @@ async fn store_css(
                 )
             })
             .collect();
-        for (i, req, fetched_res) in fetch_all(state, pending, cookies).await {
+        for (i, req, fetched_res) in fetch_all(state, pending, cookies, Some(url.as_str())).await {
             if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
                 break;
             }
@@ -1119,7 +1119,7 @@ async fn prefetch_resources(
         .enumerate()
         .collect();
     let t = Instant::now();
-    let done = fetch_all(&state, pending, None).await;
+    let done = fetch_all(&state, pending, None, Some(base.as_str())).await;
     let mut bytes = 0usize;
     for (_, req, res) in done {
         let Ok(f) = res else { continue };
@@ -1143,18 +1143,21 @@ async fn fetch_all(
     state: &Arc<AppState>,
     pending: Vec<(usize, sanitize::ResourceRequest)>,
     cookies: Option<&[fetch::CookiePair]>,
+    referer: Option<&str>,
 ) -> Vec<(usize, sanitize::ResourceRequest, Result<fetch::Fetched>)> {
     let http = state.http.clone();
     let concurrency = resource_concurrency();
     let cookies_owned: Option<Vec<fetch::CookiePair>> = cookies.map(|c| c.to_vec());
+    let referer_owned: Option<String> = referer.map(|r| r.to_string());
     let mut done = futures::stream::iter(pending.into_iter().map(move |(index, req)| {
         let http = http.clone();
         let cookies_item = cookies_owned.clone();
+        let referer_item = referer_owned.clone();
         async move {
             let t_item = Instant::now();
             let fetched_res = match &cookies_item {
-                Some(cs) => http.get_with_cookies(&req.url, fetch::MAX_RESOURCE, cs).await,
-                None => http.get(&req.url, fetch::MAX_RESOURCE).await,
+                Some(cs) => http.get_with_cookies(&req.url, fetch::MAX_RESOURCE, cs, referer_item.as_deref()).await,
+                None => http.get(&req.url, fetch::MAX_RESOURCE, referer_item.as_deref()).await,
             };
             let ms_item = t_item.elapsed().as_millis() as u64;
             // 1 本だけ遅い素材が全体を決めるので、遅い個体は名前を出す
@@ -1235,6 +1238,7 @@ async fn fetch_all_cached(
     pending: Vec<(usize, sanitize::ResourceRequest)>,
     cache: &mut HashMap<String, fetch::Fetched>,
     cookies: Option<&[fetch::CookiePair]>,
+    referer: Option<&str>,
 ) -> Vec<(usize, sanitize::ResourceRequest, Result<fetch::Fetched>)> {
     let mut hits = Vec::new();
     let mut miss = Vec::new();
@@ -1244,7 +1248,7 @@ async fn fetch_all_cached(
             None => miss.push((index, req)),
         }
     }
-    let mut done = fetch_all(state, miss, cookies).await;
+    let mut done = fetch_all(state, miss, cookies, referer).await;
     done.extend(hits);
     done.sort_by_key(|(index, _, _)| *index);
     done
@@ -2095,6 +2099,26 @@ mod tests {
         assert!(
             src.contains("cdp::note_render_host(url.as_str())"),
             "描くと決めたホストを覚える"
+        );
+    }
+
+    // Referer 無しのサブリソース取得を 403 で弾く画像 CDN（i.pximg.net 等）向け。
+    // ブラウザの標準挙動として、埋め込み元の頁 URL を Referer に付けて素材を取りに行く。
+    #[test]
+    fn resource_fetches_carry_the_page_as_referer() {
+        let fetch_src = include_str!("fetch.rs");
+        assert!(
+            fetch_src.contains("reqwest::header::REFERER"),
+            "素材取得に Referer を付ける"
+        );
+        let src = include_str!("service.rs");
+        assert!(
+            src.contains("Some(final_url.as_str())"),
+            "本体の波は頁の final_url を Referer にする"
+        );
+        assert!(
+            src.contains("referer_item.as_deref()"),
+            "各素材の取得に Referer を渡す"
         );
     }
 
