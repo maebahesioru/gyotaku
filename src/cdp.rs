@@ -2166,10 +2166,14 @@ const CANVAS_JS: &str = r##"(() => {
       // 置き場所ごと伸ばすので、絵は箱いっぱいに敷く（窓幅が変わっても黒く抜けない）。
       target.style.setProperty("width", "100%", "important");
       target.style.setProperty("height", "100%", "important");
+      // 高さ100%の祖先チェーンは、保存側のスコープ化や canvas の除去で切れると 0 に潰れる
+      // （実測: 焼き付け img が 1400x0）。切り取った高さを床として刻む。
+      target.style.setProperty("min-height", ch + "px", "important");
       im.style.setProperty("left", "0", "important");
       im.style.setProperty("top", "0", "important");
       im.style.setProperty("width", "100%", "important");
       im.style.setProperty("height", "100%", "important");
+      im.style.setProperty("min-height", ch + "px", "important");
       im.style.setProperty("object-fit", "cover", "important");
     } else {
       im.style.setProperty("left", (left - tr.left) + "px", "important");
@@ -3473,6 +3477,10 @@ mod tests {
             "幅を直しても遅延読み込みのままにしない"
         );
         assert!(src.contains("画面に描かれた絵を"), "何枚写したかをログに出す");
+        assert!(
+            CANVAS_JS.contains("im.style.setProperty(\"min-height\", ch + \"px\", \"important\")"),
+            "高さ100%のチェーンが切れても焼き付けが潰れないよう床を刻む"
+        );
         // 読み込みが済んでから出る告知は、操作段の覆い閉じでは間に合わない。
         assert!(LATE_DISMISS_JS.contains("表示しない"), "文字だけの閉じる操作子も押す");
         assert!(LATE_DISMISS_JS.contains("role=dialog"), "dialog の作りも見る");
