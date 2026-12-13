@@ -2263,8 +2263,24 @@ const IFRAME_REPLACE_JS: &str = r##"(() => {
   img.style.setProperty("border", "0", "important");
   img.style.setProperty("margin", "0", "important");
   img.style.setProperty("max-width", "none", "important");
+  // 枠を外すと in-flow の高さを失って祖先が潰れる（広告帯など）。除去前の高さを控え、縮んだ分を戻す。
+  const ancHeights = [];
+  if (parent) {
+    let anc = parent;
+    while (anc && anc !== document.body) {
+      ancHeights.push([anc, anc.getBoundingClientRect().height]);
+      anc = anc.parentElement;
+    }
+  }
   parent.insertBefore(img, el);
   el.remove();
+  for (const pair of ancHeights) {
+    const a = pair[0];
+    if (pair[1] > 0 && a.getBoundingClientRect().height < pair[1] - 1) {
+      a.style.setProperty("height", Math.round(pair[1]) + "px", "important");
+      a.style.setProperty("box-sizing", "border-box", "important");
+    }
+  }
   return true;
 })()"##;
 
@@ -3364,6 +3380,10 @@ mod tests {
         assert!(
             IFRAME_REPLACE_JS.contains("__gyFrameClip"),
             "写し取った交わりの大きさで静止画を置く"
+        );
+        assert!(
+            IFRAME_REPLACE_JS.contains("ancHeights"),
+            "枠を外して潰れた祖先の高さを戻し、上のクリップに写し取りを切らせない"
         );
         assert!(
             STATE_ATTR_JS.contains("data-gy-keep"),

@@ -1775,3 +1775,11 @@ Stack Overflow の魚拓では本体の CSS（stacks.css など）が1本も入�
 
 対象: http://127.0.0.1:8099/a/s5g4x99vG-KrNyUxRMQVgA
 
+#### sweep7 その2（NY Times 帯のクリップと cinemagraph の黒矩形）を直す
+
+NY Times トップの魚拓では、上部いっぱいの購読帯（高さ270px）が上半分しか見えず、その下で白く間延びしていた。帯の実体は Google Ad Manager の iframe で、取得時に静止画化した際 in-flow の iframe を外すと親コンテナ（高さ271px）が潰れ、静止画が見切れた。配信側でクリップ祖先（overflow:hidden のコンテナ）が画像下端より短く潰れた場合に画像下端まで戻すとともに、取得側 IFRAME_REPLACE_JS でも枠を外す前に祖先の高さを控え、縮んだ分を戻すようにした。帯は270px全面（山写真＋青い購読ブロック＋「SUBSCRIBE NOW」まで）見えるようになった。
+
+右カラムの「Sunny Florida Backgammon Club」の動画も黒矩形になっていた。素材化動画は保存時に preload=none が付いておりフレームが読まれなかったため、配信側で素材化動画（src が /r/ 始まり）の preload を外し muted を明示する fixLocalVideos を足した。修正後は動画が実際に再生中であることを実測した（canvas 輝度 avg=94、currentTime が進行）。テスト 66/14/67 passed。
+
+対象: http://127.0.0.1:8099/a/EDWcZ3GMbcKCMeWEbvhjtw
+

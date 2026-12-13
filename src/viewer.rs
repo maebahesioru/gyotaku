@@ -1769,6 +1769,19 @@ const SCRIPT: &str = r##"
     }
   }
   swapVideos();
+  // 素材化した動画は preload="none" のままだと魚拓では二度と読み込まれない（ライブはJSが外す前提）。外して先頭フレームを出させる。
+  function fixLocalVideos() {
+    var vids = document.querySelectorAll('video');
+    for (var i = 0; i < vids.length; i++) {
+      var v = vids[i];
+      var s = v.getAttribute('src') || '';
+      if (s.indexOf('/r/') !== 0) { continue; }
+      v.removeAttribute('preload');
+      v.muted = true;
+      if (v.hasAttribute('autoplay')) { v.setAttribute('playsinline', ''); }
+    }
+  }
+  fixLocalVideos();
   function fitFrames() {
     var imgs = document.querySelectorAll('img[data-gy-frame="1"], video[data-gy-frame="1"]');
     var gp = document.querySelector('.g-page');
@@ -1806,6 +1819,19 @@ const SCRIPT: &str = r##"
         img.style.setProperty('width', gp.offsetWidth + 'px', 'important');
         img.style.setProperty('height', H + 'px', 'important');
         img.style.setProperty('object-fit', 'cover', 'important');
+        // 凍結で枠が潰れ、上の overflow:hidden の祖先に切られることがある（広告帯など）。
+        // 潰れた祖先（元の高さの6割未満）だけ、画像の下端まで戻す。
+        var ir = img.getBoundingClientRect();
+        var anc2 = parent;
+        while (anc2 && anc2 !== gp) {
+          var acs = window.getComputedStyle(anc2);
+          var ar = anc2.getBoundingClientRect();
+          if ((acs.overflowY === 'hidden' || acs.overflowY === 'clip') && ar.height > 0 && ar.height < keepH * scale * 0.6 && ar.bottom < ir.bottom - 1 && ar.top <= ir.top + 1) {
+            anc2.style.setProperty('height', ((ir.bottom - ar.top) / scale) + 'px', 'important');
+            anc2.style.setProperty('box-sizing', 'border-box', 'important');
+          }
+          anc2 = anc2.parentElement;
+        }
         if (img.dataset.gyTall === '1') {
           // 画像だけ伸ばすとヒーロー節の下にはみ出す。同じ上端の節側の箱は全部同じ高さへ合わせる
           // （流れを決める箱がどれかは頁次第で、1つだけ選ぶと外して本文に被さる。同じ上端で
@@ -1872,6 +1898,8 @@ mod tests {
             "controls を外すのが host 判定より後ろにある（二重バーの再発）"
         );
         assert!(SCRIPT.contains("vv.removeAttribute('controls')"));
+        assert!(SCRIPT.contains("fixLocalVideos"), "素材化動画の preload=none を外す");
+        assert!(SCRIPT.contains("overflowY"), "潰れたクリップ祖先を画像下端まで戻す");
     }
 
     /// 固定パネルが本文へ重なった状態で保存された頁では、パネルを消さずに
