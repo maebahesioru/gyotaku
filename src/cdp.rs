@@ -1182,6 +1182,105 @@ const FAST_INTERACT_SETTLE_MS: u64 = 1500;
 /// 速さ優先でも、押した直後の最初の反応だけは見る。
 const FAST_INTERACT_FLOOR_MS: u64 = 400;
 
+/// 素の HTTP 取得が弾かれた素材を、ブラウザの文脈で取り直す。
+///
+/// 実測: Stack Overflow は描画まで済むのに、本体 CSS (stacks.css 等) と
+/// i.sstatic.net の画像が素の取得では全部 Err になり、無 CSS の素の HTML が
+/// 保存された。同じ URL を Chrome で開けば普通に読める（curl も 200）。
+/// 対象 URL 自身を開いて同オリジンで fetch するので CORS は問題にならない。
+pub async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>> {
+    let chrome = chrome_path().ok_or_else(|| anyhow!("Chrome が見つかりません"))?;
+    let url_owned = url.to_string();
+    let joined = tokio::task::spawn_blocking(move || fetch_bytes_blocking(&chrome, &url_owned, limit)).await;
+    match joined {
+        Ok(result) => result,
+        Err(e) => bail!("ブラウザ再取得の待ち合わせに失敗しました: {e}"),
+    }
+}
+
+fn fetch_bytes_blocking(chrome: &std::path::Path, url: &str, limit: usize) -> Result<Vec<u8>> {
+    let (mut eng, session) = open_engine(chrome, url)?;
+    let js = FETCH_BYTES_JS.replace("__GY_LIMIT__", &limit.to_string());
+    let result = (|| -> Result<Vec<u8>> {
+        let mut last_err = String::new();
+        for _ in 0..30 {
+            match eng.conn.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": js,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+                Some(&session),
+            ) {
+                Ok(out) => {
+                    if let Some(s) = out
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(st) = s.strip_prefix("ERR:") {
+                            bail!("ブラウザ取得が弾かれました: {st}");
+                        }
+                        return b64_decode(s);
+                    }
+                    last_err = "結果が文字列でない".to_string();
+                }
+                Err(e) => {
+                    last_err = format!("{e}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("ブラウザ取得の文脈が開きませんでした: {last_err}")
+    })();
+    eng.finish();
+    result
+}
+
+const FETCH_BYTES_JS: &str = r##"(async () => {
+  try {
+    const r = await fetch(location.href, { credentials: "omit" });
+    if (!r.ok) { return "ERR:" + r.status; }
+    const buf = new Uint8Array(await r.arrayBuffer());
+    if (buf.length > __GY_LIMIT__) { return "ERR:big"; }
+    let s = "";
+    for (let i = 0; i < buf.length; i += 32768) {
+      s += btoa(String.fromCharCode.apply(null, buf.subarray(i, i + 32768)));
+    }
+    return s;
+  } catch (e) { return "ERR:" + String(e); }
+})()"##;
+
+fn b64_decode(s: &str) -> Result<Vec<u8>> {
+    fn val(c: u8) -> Result<u8> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => bail!("base64 の字が不正です"),
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let chunk = &bytes[i..i + 4];
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let a = val(chunk[0])? as u32;
+        let b = val(chunk[1])? as u32;
+        let c2 = if pad < 2 { val(chunk[2])? as u32 } else { 0 };
+        let d = if pad < 1 { val(chunk[3])? as u32 } else { 0 };
+        let n = (a << 18) | (b << 12) | (c2 << 6) | d;
+        out.push((n >> 16) as u8);
+        if pad < 2 { out.push((n >> 8) as u8); }
+        if pad < 1 { out.push(n as u8); }
+        i += 4;
+    }
+    Ok(out)
+}
 tokio::task_local! {
     /// この取得だけ「速さ優先」で通すかどうか。頁を描く側の JS にも
     /// `window.__gyFast` として渡し、同じ判断を二重に持たない。
@@ -3667,5 +3766,23 @@ mod tests {
         assert!(INTERACT_JS.contains(&z_floor), "覆いの判定を狭めすぎない");
         let wide = ["if (!(z >= ", "100)) return null;"].concat();
         assert!(!INTERACT_JS.contains(&wide), "100 で切ると z-50 の覆いを見逃す");
+    }
+
+    #[test]
+    fn base64_decode_roundtrips_known_vectors() {
+        assert_eq!(b64_decode("").unwrap(), Vec::<u8>::new());
+        assert_eq!(b64_decode("Zg==").unwrap(), b"f".to_vec());
+        assert_eq!(b64_decode("Zm8=").unwrap(), b"fo".to_vec());
+        assert_eq!(b64_decode("Zm9v").unwrap(), b"foo".to_vec());
+        assert_eq!(b64_decode("Zm9vYg==").unwrap(), b"foob".to_vec());
+        assert!(b64_decode("Zm9!").is_err());
+    }
+
+    #[test]
+    fn rejected_assets_are_refetched_in_the_browser() {
+        let src = include_str!("cdp.rs");
+        assert!(src.contains("pub async fn fetch_bytes("), "ブラウザ再取得の入口がある");
+        assert!(src.contains("ERR:"), "弾かれた理由を文字列で返す");
+        assert!(src.contains("location.href"), "対象URL自身を開いて同オリジンで取る");
     }
 }

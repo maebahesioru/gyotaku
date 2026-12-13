@@ -1769,3 +1769,9 @@ zenn.dev トップの魚拓では、右側だけがグレーの膜で覆われ�
 
 対象: http://127.0.0.1:8099/a/Dj6TnuV94k7eCI_YCesYBw
 
+#### sweep7（Stack Overflow の CSS が丸ごと入らない問題）を直す
+
+Stack Overflow の魚拓では本体の CSS（stacks.css など）が1本も入らず、無地の素の HTML になっていた。サーバログでは stackoverflow.com/Content/* と i.sstatic.net の取得が全て 0B（失敗）で、curl では同 URL を普通に取れるため、自前の HTTP クライアント（reqwest/rustls）の TLS 指紋を弾いていると確定させた。そこで素材取得で失敗したもの（CSS を先に、次に画像、上限付き）を、対象 URL 自身を開いた Chrome の文脈で取り直すフォールバックを素材取得段に足した（ページ内 fetch→base64 で返す）。保存HTMLは無改変で、取り直し分も通常の素材と同じ置き場所に入る。取り直した魚拓では stacks.css 830,743B・primary.css 383,641B が curl 実測とバイト一致で入り、トップバー・サイドバー・コードの色までライブ通りになった。テスト 66/14/67 passed。
+
+対象: http://127.0.0.1:8099/a/s5g4x99vG-KrNyUxRMQVgA
+

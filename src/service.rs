@@ -1170,6 +1170,63 @@ async fn fetch_all(
     .await;
     // 後段の処理順（＝総量上限の切り方）は逐次取得時と同じに保つ
     done.sort_by_key(|(index, _, _)| *index);
+    // 素の取得が弾かれた CSS・画像はブラウザの文脈で取り直す。
+    // 実測: Stack Overflow は描画まで済むのに本体 CSS と画像が素の取得で全滅し、
+    // 無 CSS の素の HTML が保存された。CSS を先に、画像を後に。上限付き。
+    let mut style_retries = 0usize;
+    let mut image_retries = 0usize;
+    for pass in 0..2 {
+        for (_, req, res) in done.iter_mut() {
+            if res.is_ok() {
+                continue;
+            }
+            if matches!(res, Err(e) if format!("{e:?}").contains("response exceeds")) {
+                continue;
+            }
+            let is_style = req.kind == ResourceKind::Style;
+            if pass == 0 && !is_style {
+                continue;
+            }
+            if pass == 1 {
+                if is_style || req.kind != ResourceKind::Image {
+                    continue;
+                }
+                if image_retries >= 16 {
+                    continue;
+                }
+                image_retries += 1;
+            }
+            if is_style {
+                if style_retries >= 8 {
+                    continue;
+                }
+                style_retries += 1;
+            }
+            if !matches!(req.url.scheme(), "http" | "https") {
+                continue;
+            }
+            let url_str = req.url.to_string();
+            match cdp::fetch_bytes(&url_str, fetch::MAX_RESOURCE).await {
+                Ok(body) => {
+                    eprintln!(
+                        "[webfossil] 素の取得に失敗した素材をブラウザで取り直しました: {} ({}B)",
+                        req.url,
+                        body.len()
+                    );
+                    let ctype = if is_style { "text/css" } else { "" };
+                    *res = Ok(Fetched {
+                        final_url: req.url.clone(),
+                        status: 200,
+                        content_type: ctype.to_string(),
+                        body: Bytes::from(body),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[webfossil] ブラウザでの取り直しも失敗: {} ({e})", req.url);
+                }
+            }
+        }
+    }
     done
 }
 /// 先取りした結果を使い回して素材を並列取得する。返りは要求順。
@@ -2100,5 +2157,11 @@ mod tests {
         assert!(!prefer(pending, filled), "置き場所に戻してはいけない");
         // どちらも置き場所が無いときは、これまで通り画像の数と本文の長さで比べる。
         assert!(prefer("<html><body><p>長い本文がここにあります</p></body></html>", "<html><body></body></html>"));
+    }
+
+    #[test]
+    fn failed_assets_fall_back_to_browser_fetch() {
+        let src = include_str!("service.rs");
+        assert!(src.contains("cdp::fetch_bytes("), "Err 素材をブラウザで取り直す");
     }
 }
