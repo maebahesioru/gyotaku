@@ -1756,3 +1756,9 @@ The Verge では画像の src ごと消えていた。原因は素材予算の�
 
 対象: http://127.0.0.1:8099/a/UGiwclL9TLX59NDZ7XUeKA
 
+#### sweep5 残件その2（Medium の本文が画面外へ押し出される問題）を直す
+
+Medium トップの魚拓では、プライバシーバナー（Ketch）の根要素 #lanyard_root に配信時に `height: 813px !important` が刻印され、本文（Human stories & ideas のヒーロー）が画面1枚分下へ押し出されていた。保存HTML自体は正常で、刻印は配信側 viewer の pinTop によるものだった。pinTop は「高さが潰れた先頭要素」を検出して画面高へピン留めするが、その「フロー内に本文があるか」の判定が要素自身の position だけを見ていたため、fixed バナーの内側にある static のボタンや文字を本文と誤認した。判定を祖先まで遡るよう直し（絶対配置要素の内側の子孫はフロー内と数えない）、刻印されなくなった。既存魚拓のまま直る（取り直し不要）ことを実測し、NHK（pinTop の本来の対象）でも回帰なしを確認した。テスト 63/14/67 passed。
+
+対象: http://127.0.0.1:8099/a/rTbuKCG2RQeI5vE5cvQFCg
+

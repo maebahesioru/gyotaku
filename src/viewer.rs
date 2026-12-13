@@ -998,8 +998,18 @@ const SCRIPT: &str = r##"
     // （実測: NHK の .blockSkip。絶対配置の <a> を中身と数えて頁全体の高さを焼き付けた）。
     var all = top.querySelectorAll('*'), i, hasContent = false;
     for (i = 0; i < all.length; i++) {
-      var cs = window.getComputedStyle(all[i]);
-      if (cs && (cs.position === 'absolute' || cs.position === 'fixed')) { continue; }
+      // 絶対配置要素の内側にある子孫もまた画面外の文脈に属する。要素自身だけを
+      // 見ると、fixed バナーの内側の静的なボタンや文字を「フロー内の本文」と
+      // 誤認し、正当に 0 高さのオーバーレイ根まで画面高へピン留めしてしまう
+      // （実測: Medium の #lanyard_root。バナー本体は fixed、その内側は全部 static）。
+      var anc = all[i], outOfFlow = false;
+      while (anc) {
+        var acs = window.getComputedStyle(anc);
+        if (acs && (acs.position === 'absolute' || acs.position === 'fixed')) { outOfFlow = true; break; }
+        if (anc === top) { break; }
+        anc = anc.parentElement;
+      }
+      if (outOfFlow) { continue; }
       if (all[i].offsetHeight > 0 || all[i].scrollHeight > 0) { hasContent = true; break; }
     }
     if (!hasContent) { return; }
