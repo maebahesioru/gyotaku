@@ -1063,6 +1063,9 @@ const SCRIPT: &str = r##"
   // Intro__content inline opacity:0。規則側に opacity は無く animationName も none）。
   // フロー内・可視・矩形あり・文字かメディアを持つ器だけを戻す。正当に隠れた
   // 要素は visibility:hidden か absolute/fixed のことが多く、条件で外れる。
+  // ただし規則側 (stylesheet) で隠れた要素は起こさない。凍結アニメーションの
+  // 残骸は inline 由来だけなので、inline opacity:0 の要素に限る（実測:
+  // Substack の回転見出しは規則で隠れる変種まで起こして重なった）。
   var revealRuns = 0;
   function revealFrozen() {
     revealRuns++;
@@ -1071,6 +1074,8 @@ const SCRIPT: &str = r##"
     for (var i = 0; i < all.length; i++) {
       var el = all[i];
       if (!el.style || el.hasAttribute('data-gy-revealed')) { continue; }
+      var inl = el.style.opacity;
+      if (!inl || parseFloat(inl) !== 0) { continue; }
       var cs = window.getComputedStyle(el);
       if (!cs || cs.opacity !== '0' || cs.visibility !== 'visible' || cs.display === 'none') { continue; }
       if (cs.position === 'absolute' || cs.position === 'fixed') { continue; }
@@ -1081,6 +1086,37 @@ const SCRIPT: &str = r##"
       if (!txt && !media) { continue; }
       el.setAttribute('data-gy-revealed', '1');
       el.style.setProperty('opacity', '1', 'important');
+    }
+    // 回転する見出しなどの変種グループは、取得時の状態属性 (data-active 等) が
+    // 保存側で落ちると全員が規則側で隠れたまま何も見えなくなる（実測:
+    // Substack の回転見出しはキャプチャが不採用になると素の HTML が採用され、
+    // 凍結マーカーを持たないまま data-active が消毒で落ちた）。親ごとに、
+    // 同じ tag・class の子が並び全員 opacity:0 (display あり) なら先頭の
+    // 1 本だけを起こして見えている状態に寄せる。
+    var parents = doc.querySelectorAll('.g-page *');
+    for (var j = 0; j < parents.length; j++) {
+      var p = parents[j];
+      if (p.hasAttribute('data-gy-rotfix')) { continue; }
+      var kids = [];
+      for (var c = p.firstElementChild; c; c = c.nextElementSibling) { kids.push(c); }
+      if (kids.length < 2) { continue; }
+      var fst = kids[0];
+      if (typeof fst.className !== 'string') { continue; }
+      var same = true;
+      for (var k = 0; k < kids.length; k++) {
+        if (kids[k].tagName !== fst.tagName || kids[k].className !== fst.className) { same = false; break; }
+      }
+      if (!same) { continue; }
+      var allHidden = true;
+      for (var m = 0; m < kids.length; m++) {
+        var kcs = window.getComputedStyle(kids[m]);
+        if (!kcs || kcs.opacity !== '0' || kcs.display === 'none' || kcs.visibility !== 'visible') { allHidden = false; break; }
+      }
+      if (!allHidden) { continue; }
+      p.setAttribute('data-gy-rotfix', '1');
+      fst.setAttribute('data-gy-revealed', '1');
+      fst.style.setProperty('opacity', '1', 'important');
+      fst.style.setProperty('transform', 'none', 'important');
     }
   }
   // 配信側では遅延読込が発火しないまま未読込の img が残る頁がある（実測: TVer。

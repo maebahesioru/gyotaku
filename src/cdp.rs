@@ -1910,7 +1910,7 @@ const TABS_JS: &str = r##"(async () => {
 
 /// 各 data 属性を一時的に外し、computed style が変わったものだけを `data-gy-keep`
 /// に書き残す。値の大きい追跡用属性（data-gtm-* 等）は見た目に効かないので拾わない。
-/// 走査は 4 秒で打ち切る（属性の多い頁でも取得を止めない）。
+/// 走査は 10 秒で打ち切る（属性の多い頁でも取得を止めない）。
 const STATE_ATTR_JS: &str = r##"(() => {
   const SIG = (el) => {
     const s = getComputedStyle(el);
@@ -1927,9 +1927,15 @@ const STATE_ATTR_JS: &str = r##"(() => {
       if (n.indexOf('data-') === 0 && n !== 'data-gy-keep') { names.push(n); }
     }
     if (names.length === 0) { continue; }
+    // 出現アニメーションの最中は computed がアニメーション値で、属性を
+    // 外しても変わらない（両方 0）と誤判定する。判定前に終端へ進めて、
+    // 終了状態で比べる。cancel は fill が残って逆に変わらなくなるため使わない
+    // （実測: Substack の回転見出しは enter 中に freeze を引くと data-active が落ちる）。
+    // 無限アニメーションは finish() が例外になるので個別に握りつぶす。
+    try { for (const a of el.getAnimations()) { try { a.finish(); } catch (e) {} } } catch (e) {}
     const keep = [];
     for (const name of names) {
-      if (performance.now() - t0 > 4000) { break; }
+      if (performance.now() - t0 > 10000) { break; }
       const val = el.getAttribute(name);
       const before = SIG(el);
       el.removeAttribute(name);

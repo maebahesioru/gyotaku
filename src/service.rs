@@ -917,6 +917,7 @@ fn render_archive(
     } else {
         String::new()
     };
+    sanitize::strip_keep_markers(&prepared.doc);
     let body_html = serialize_body(&prepared.doc)?;
     let text = sanitize::extract_text(&prepared.doc);
     let markdown = sanitize::to_markdown(&prepared.doc, &prepared.title, prepared.base.as_str());

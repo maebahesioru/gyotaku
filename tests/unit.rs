@@ -1321,6 +1321,7 @@ fn state_attributes_marked_at_capture_are_restored_but_the_marker_is_not() {
     );
     let base = Url::parse("https://example.com/").unwrap();
     let p = sanitize::prepare(html, &base).expect("prepare");
+    sanitize::strip_keep_markers(&p.doc);
     let divs: Vec<_> = p.doc.select("div").expect("div が消えた").collect();
     assert_eq!(divs.len(), 2, "div の数が変わった");
     let kept = &divs[0];

@@ -1243,7 +1243,18 @@ fn clean_attributes(el: &ElementData) {
                 | "formnovalidate"
         )
     });
-    el.attributes.borrow_mut().remove("data-gy-keep");
+}
+
+/// 保持目印 data-gy-keep を最終段で落とす。マーカー除去を clean_attributes から
+/// ここへ移したのは、要素へ clean が複数回当たると 1 回目の除去で 2 回目の
+/// keep 判定が空になり保持すべき data 属性が落ちるため（冪等に保つ）。
+pub fn strip_keep_markers(doc: &NodeRef) {
+    let nodes: Vec<NodeRef> = doc.descendants().collect();
+    for node in nodes {
+        if let Some(el) = node.as_element() {
+            el.attributes.borrow_mut().remove("data-gy-keep");
+        }
+    }
 }
 
 /// 抽出した動画を、本文の最初の video に 1 本だけ差し込む。
