@@ -473,6 +473,9 @@ const SCRIPT: &str = r##"
       // （焼き付けた地図は webp で出す）。
       if (imgs[i].getAttribute('data-gy-frame') === '1') { continue; }
       if (src.indexOf('data:image/jpeg') === 0) { continue; }
+      // アイコン等の SVG を data URI で埋めた画像は焼き付けではない
+      // (実測: Framer 系の装飾 SVG が地図と誤認され枠いっぱいに広げられた)。
+      if (src.indexOf('data:image/svg') === 0) { continue; }
       if (!frameOf(imgs[i])) { continue; }
       out.push(imgs[i]);
     }
@@ -1117,6 +1120,43 @@ const SCRIPT: &str = r##"
       fst.setAttribute('data-gy-revealed', '1');
       fst.style.setProperty('opacity', '1', 'important');
       fst.style.setProperty('transform', 'none', 'important');
+    }
+    // 逆向き: JS アニメーションで回す回転子は、保存側では全員が静止状態
+    // (opacity:1) のまま親の枠に絶対配置で積み重なる (実測: Slack の動的
+    // 見出しは slot 内の回転子が全員 opacity:1 で重なって読めなかった)。
+    // 同じ親の中で左上が揃って重なる絶対配置のテキスト子が複数なら、
+    // 先頭だけを残して他を隠す。画像 (焼き付け等) は対象外。
+    for (var j2 = 0; j2 < parents.length; j2++) {
+      var p2 = parents[j2];
+      if (p2.hasAttribute('data-gy-stackfix')) { continue; }
+      var kids2 = [];
+      for (var c2 = p2.firstElementChild; c2; c2 = c2.nextElementSibling) { kids2.push(c2); }
+      if (kids2.length < 2) { continue; }
+      var stack = [];
+      for (var n2 = 0; n2 < kids2.length; n2++) {
+        var kc = kids2[n2];
+        if (kc.tagName === 'IMG' || kc.tagName === 'VIDEO' || kc.tagName === 'CANVAS' || kc.tagName === 'SVG' || kc.tagName === 'PICTURE') { continue; }
+        if (!(kc.textContent || '').trim()) { continue; }
+        var kcs2 = window.getComputedStyle(kc);
+        if (!kcs2 || kcs2.position !== 'absolute' || parseFloat(kcs2.opacity) <= 0.05 || kcs2.visibility !== 'visible' || kcs2.display === 'none') { continue; }
+        var kr = kc.getBoundingClientRect();
+        if (kr.width < 8 || kr.height < 8) { continue; }
+        stack.push({ el: kc, x: Math.round(kr.x), y: Math.round(kr.y) });
+      }
+      if (stack.length < 2) { continue; }
+      var changed = false;
+      for (var a2 = 1; a2 < stack.length; a2++) {
+        for (var b2 = 0; b2 < a2; b2++) {
+          var va = stack[a2], vb = stack[b2];
+          if (Math.abs(va.x - vb.x) <= 2 && Math.abs(va.y - vb.y) <= 2) {
+            stack[a2].el.style.setProperty('opacity', '0', 'important');
+            stack[a2].el.style.setProperty('visibility', 'hidden', 'important');
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) { p2.setAttribute('data-gy-stackfix', '1'); }
     }
   }
   // 配信側では遅延読込が発火しないまま未読込の img が残る頁がある（実測: TVer。
@@ -2083,6 +2123,7 @@ mod tests {
         assert!(SCRIPT.contains("data-gy-rootfs"), "rem 基底の補正に目印が無い");
         assert!(SCRIPT.contains("data-gy-bgfix"), "塗り直し済みの印が無い");
         assert!(SCRIPT.contains("function revealFrozen()"), "凍結した opacity:0 の戻しが無い");
+        assert!(SCRIPT.contains("data-gy-stackfix"), "積み重なった回転子の解消が無い");
         assert!(SCRIPT.contains("data-gy-revealed"), "凍結戻しの目印が無い");
         assert!(SCRIPT.contains("function eagerLazy()"), "配信時の lazy 倒しが無い");
         assert!(

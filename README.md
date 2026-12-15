@@ -1858,3 +1858,25 @@ POST /api/v1/capture 経路で取る）。goo.ne.jp は DNS 解決失敗で取�
 他は 0 のままであることをプローブで確認し、スクショでも見出しが一本だけ正常に
 表示される。テスト 67/14/67 passed。
 
+
+### sweep11 残件: Slack の CSS 予算・見出し回転子・Miro アイコン・Supabase メニュー枠
+
+症状: slack.com は上部ナビが無装飾な素の箇条書きリンク、見出しの回転語が重なって
+読めない。miro.com は小さい SVG アイコンが画面前面に巨大化して被覆する。
+supabase.com は閉じたはずのナビメニュー枠が展開してヒーロー見出しと重なる。
+1. 素材の総量予算 (64MiB) は保存順に消費されるため、動画・画像を先に保存すると
+   後段の CSS が枠不足で全滅した。保存順を「画像 → CSS 本体 → 子フォント (後段
+   キューへ遅延)」に変え、CSS 本体分の枠を予約するよう資料順を組み替えた。
+2. Slack の見出し回転子は JS アニメーション (opacity/transform) で隠す設計で、
+   静止した保存物では全員 opacity:1 のまま絶対配置で積み重なる。配信側
+   revealFrozen に積み重なり解消を追加: 同一親で左上が揃って重なる絶対配置の
+   テキスト要素が複数あれば先頭だけ残す (画像・動画・canvas・SVG は対象外)。
+3. Miro のアイコンは長い SVG data URI で、配信側の焼き付け地図判定
+   (img[src^="data:image/"] が 8192 字以上) に誤認され親枠いっぱいに広げられた。
+   SVG data URI は焼き付けではないとして判定から除外した。
+4. Supabase のメニュー枠は Radix の data-state=closed で潰れる設計だが、消毒が
+   data-state を落とすため 328px のまま展開した。data-state を保持属性に加えた。
+検証: 再取得 XC-mehjFMQqw0aWBtadDRg で stylesheet 10 本・フォント/画像/動画と同居し
+ナビ正常表示、見出しは先頭の語だけ表示。Miro はアイコンが原寸 (data-gy-baked 消滅)。
+Supabase は再取得 P6JapYAxELma9GB3AD29Lw で枠の高さ 1px・見出しの重なり解消。
+テスト 67/14/67 passed。

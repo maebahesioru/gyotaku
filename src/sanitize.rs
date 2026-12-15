@@ -1160,7 +1160,7 @@ fn url_body(bytes: &[u8], mut j: usize) -> Option<(usize, usize)> {
 /// `data-gy-pop` は取得のときに開いて控えたメニューの中身（HTML 文字列）で、
 /// 配信時にだけ再生する。どれも値が CSS を選ぶか、配信側の自前スクリプトが
 /// 読むだけで、頁のスクリプトは動かせない（CSP も script-src を塞いでいる）。
-const KEPT_DATA_ATTRIBUTES: [&str; 16] = [
+const KEPT_DATA_ATTRIBUTES: [&str; 17] = [
     "data-bs-theme",
     "data-theme",
     "data-color-mode",
@@ -1184,6 +1184,9 @@ const KEPT_DATA_ATTRIBUTES: [&str; 16] = [
     // 配信時にだけ、静止画を実動画へ戻す（頁のスクリプトは動かさない）。
     "data-gy-ytid",
     "data-gy-vsrc",
+    // Radix 等の UI 部品は data-state（closed/open 等）で高さ・表示を切り替える。
+    // これを落とすと閉じたはずのメニュー枠が展開したまま保存される。
+    "data-state",
 ];
 
 /// この data 属性は配色の切り替えに使われるので残す、という判定。

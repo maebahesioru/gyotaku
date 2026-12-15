@@ -439,34 +439,56 @@ async fn finish_capture(
         let t_wave = Instant::now();
         let done = fetch_all_cached(state, pending, &mut prefetched, cookies.as_deref(), Some(final_url.as_str())).await;
         let ms_wave = t_wave.elapsed().as_millis() as u64;
-        // CSS は中の url()/@import も素材なので後段で処理する（深さ2まで）
+        // CSS は中の url()/@import も素材なので別枠に分ける（深さ2まで）。
+        // 保存は CSS を先に行う: 後段に回すと、フォント・画像・動画で総量上限を
+        // 食い切った後に残り容量が無く、小さい CSS 以外が全部落ちる（slack.com で実際に崩れた）。
         let mut css_jobs: Vec<(Url, Vec<u8>, String)> = Vec::new();
+        let mut rest: Vec<(sanitize::ResourceRequest, fetch::Fetched, String)> = Vec::new();
         for (_, req, fetched_res) in done {
-            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
-                break;
-            }
             let Ok(f) = fetched_res else {
                 continue;
             };
             let mime = resource_mime(&f.content_type, req.kind, &req.url);
             if req.kind == ResourceKind::Style && mime.starts_with("text/css") {
                 css_jobs.push((req.url.clone(), f.body.to_vec(), mime));
+            } else {
+                rest.push((req, f, mime));
+            }
+        }
+        let css_jobs: Vec<_> = css_jobs.into_iter().take(MAX_CSS_RESOURCES).collect();
+        let css_count = css_jobs.len();
+        let mut css_budget = MAX_CSS_RESOURCES;
+        // 保存の優先順位は「CSS 本文 → 画像 → フォント → 動画・スクリプト」。CSS を先行させると
+        // CSS が参照するフォント（ページによっては数十MB）が予算を食い、画像や動画が落ちる。
+        // そこで CSS 本体分の枠を確保してから残りを画像優先で保存し、最後に CSS 本体と入れ子を保存する。
+        let css_reserve: u64 = css_jobs.iter().map(|(_, b, _)| b.len() as u64).sum::<u64>() * 2 + 1024 * 1024;
+        let rest_cap = (fetch::MAX_TOTAL_RESOURCES as u64).saturating_sub(css_reserve);
+        let store_rank = |kind: sanitize::ResourceKind| match kind {
+            sanitize::ResourceKind::Image => 0u8,
+            sanitize::ResourceKind::Style => 1,
+            sanitize::ResourceKind::Font => 2,
+            sanitize::ResourceKind::Media => 3,
+            sanitize::ResourceKind::Script => 4,
+        };
+        rest.sort_by_key(|(req, _, _)| store_rank(req.kind));
+        let t_store = Instant::now();
+        for (req, f, mime) in rest {
+            if sink.total + f.body.len() as u64 > rest_cap {
                 continue;
             }
             let _ = sink.store(state, &req.url, &f.body, &mime).await;
         }
-        let ms_store = t_wave.elapsed().as_millis() as u64 - ms_wave;
-        let css_jobs: Vec<_> = css_jobs.into_iter().take(MAX_CSS_RESOURCES).collect();
-        let css_count = css_jobs.len();
-        let mut css_budget = MAX_CSS_RESOURCES;
-        let t_css = Instant::now();
+        let ms_store = t_store.elapsed().as_millis() as u64;
         for (url, body, mime) in css_jobs {
             if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
                 break;
             }
             let _ = store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref()).await;
         }
-        let ms_css = t_css.elapsed().as_millis() as u64;
+        for (font_url, font_body, font_mime) in std::mem::take(&mut sink.deferred_fonts) {
+            let _ = sink.store(state, &font_url, &font_body, &font_mime).await;
+        }
+        let ms_css = t_store.elapsed().as_millis() as u64 - ms_store;
         eprintln!(
             "[webfossil] 素材の内訳 先取り {reused} 本 / 取得 {ms_wave}ms / 保存 {ms_store}ms / CSS の入れ子 {ms_css}ms（{css_count} 本）"
         );
@@ -940,6 +962,7 @@ struct ResourceSink {
     by_hash: BTreeMap<String, (String, u64)>,
     saved: BTreeMap<String, String>,
     total: u64,
+    deferred_fonts: Vec<(Url, Vec<u8>, String)>,
 }
 
 impl ResourceSink {
@@ -993,6 +1016,7 @@ async fn store_css(
     let refs = sanitize::css_references(&text, url);
     let mut nested: BTreeMap<String, String> = BTreeMap::new();
     let mut deeper: Vec<(usize, Url, Vec<u8>, String)> = Vec::new();
+    let mut deferred_fonts: Vec<(Url, Vec<u8>, String)> = Vec::new();
     if !refs.is_empty() {
         let pending: Vec<(usize, sanitize::ResourceRequest)> = refs
             .iter()
@@ -1034,6 +1058,11 @@ async fn store_css(
                         nested.insert(refs[i].url.to_string(), h);
                     }
                 }
+            } else if inner_mime.starts_with("font/") {
+                // フォントは親 CSS より後で保存する（大きなフォント群が親や画像の枠を食わないように）。
+                // hash は内容から決まるので、差し替え用の名前は先に確定できる。
+                nested.insert(refs[i].url.to_string(), util::sha256_hex(&f.body));
+                deferred_fonts.push((req.url.clone(), f.body.to_vec(), inner_mime));
             } else if let Some(h) = sink.store(state, &req.url, &f.body, &inner_mime).await {
                 nested.insert(refs[i].url.to_string(), h);
             }
@@ -1062,7 +1091,11 @@ async fn store_css(
     // 外部 CSS もインライン style と同じくスコープ化して保存する。
     // これが無いと元サイトの body{...} や html{...} が魚拓ページの外枠まで効いてしまう。
     let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
-    sink.store(state, url, scoped.as_bytes(), mime).await
+    let stored = sink.store(state, url, scoped.as_bytes(), mime).await;
+    // フォントは全 CSS 本体の保存が終わってから残り枠でまとめて保存する
+    // （1枚ごとの直後に保存すると先に処理した CSS のフォントが後続の CSS 本体の枠を食う）。
+    sink.deferred_fonts.append(&mut deferred_fonts);
+    stored
 }
 /// 凍結した埋め込み枠に控えられた YouTube の動画 ID を拾う。重複は畳み、最大4本。
 fn yt_ids_in(html: &str) -> Vec<String> {
