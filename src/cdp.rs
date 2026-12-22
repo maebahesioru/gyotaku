@@ -260,6 +260,21 @@ pub fn has_pending_hint(dom: &str) -> bool {
     PENDING_WORDS.iter().any(|w| dom.contains(w))
 }
 
+/// SPA が API 失敗のままエラー表示で固まっていないか。
+///
+/// Misskey のノート頁は、ノート取得 API が失敗すると本文の場所に
+/// 「問題が発生しました」のプレースホルダが出たまま固まり、その状態が
+/// 魚拓になっていた（実測: 2026-12-22 の misskey.io ノート）。
+/// エラー表示とみたら一度だけ開き直して取り直す印として使う。
+/// 記事本文に同じ文言が現れる頁でも誤検知しうるが、取り直し側は
+/// 「エラーが消えた方か、中身の多い方」だけを採用するので実害は待ち時間だけ。
+pub fn has_app_error(dom: &str) -> bool {
+    if dom.contains("問題が発生しました") || dom.contains("エラーが発生しました") {
+        return true;
+    }
+    dom.to_ascii_lowercase().contains("something went wrong")
+}
+
 /// 素の HTML がインタースティシャルやボット確認画面そのものか。
 ///
 /// Amazon の「ショッピングを続ける」や Cloudflare の確認画面は HTTP 200 で
@@ -1250,7 +1265,24 @@ fn dump_dom_ready(
     } else {
         "レンダリング"
     };
-    let dom = take_dom(conn, session, label, fast)?;
+    let mut dom = take_dom(conn, session, label, fast)?;
+    // SPA が API 失敗でエラー表示のまま固まることがある（Misskey 実測:
+    // ノート頁が「問題が発生しました」のプレースホルダで保存された）。
+    // エラー表示なら一度だけ開き直し、エラーが消えた方／中身の多い方を採用する。
+    if has_app_error(&dom) {
+        eprintln!("[webfossil] アプリのエラー表示を検知しました。開き直して取り直します");
+        if navigate(conn, session, url).is_ok() {
+            let _ = wait_for_content(conn, session, cap, floor, false);
+            if pass_gate_and_return(conn, session, url) {
+                let _ = wait_for_content(conn, session, cap, floor, false);
+            }
+            if let Ok(dom2) = take_dom(conn, session, "エラー表示のため取り直し", fast) {
+                if !has_app_error(&dom2) || dom2.len() > dom.len() {
+                    dom = dom2;
+                }
+            }
+        }
+    }
     eprintln!(
         "[webfossil] 描画の内訳 起動 {t_start}ms / 遷移 {}ms / 待ち {}ms / 操作 {}ms / 引き取り {}ms",
         t_nav - t_start,
@@ -3741,6 +3773,19 @@ const INTERACT_JS: &str = r##"(async () => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_error_detects_spa_error_states() {
+        // Misskey 実測: ノート取得に失敗した頁のプレースホルダ。
+        assert!(has_app_error(
+            "<div class=\"x7arA\"><div>問題が発生しました</div><button>再試行</button></div>"
+        ));
+        assert!(has_app_error("<p>エラーが発生しました</p>"));
+        assert!(has_app_error("<h1>Something went wrong</h1>"));
+        // 通常の頁では印を付けない。
+        assert!(!has_app_error("<article><h1>今日の天気</h1><p>晴れです</p></article>"));
+        assert!(!has_app_error("<p>エラーコード 500 の直し方を解説します</p>"));
+    }
 
     /// 素の HTML の取得と Chrome の起動を重ねる「早期 navigate」は、前回
     /// 描いたホストでだけ行う。描かない頁で先に読み始めると二度読みになる。
