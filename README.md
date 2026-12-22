@@ -32,6 +32,26 @@ URL を 1 本投げると、HTML を取得・無害化して素材（CSS/画像/
 | `--render <指定>` | `auto` | JS 描画の扱い。`auto`（SPA と判定した時だけ描画）/ `off` / `always` |
 | `--media <指定>` | `auto` | 動画の実体の取り出し（`yt-dlp`）。`auto`（`<video>` があり素材が取れない時だけ）/ `off` / `always` |
 
+### 作成のスパム対策
+
+作成系の全経路（フォーム `POST /archive`、API `POST /api/v1/archives`、拡張受け口
+`POST /api/v1/capture`、MCP の `archive_url`、A2A）に、送信元ごとのレート制限・
+同一URLのクールダウン・同時実行上限を共通で課す（`service::create_archive` /
+`create_from_upload` に集約）。送信元は Cloudflare 前提で `CF-Connecting-IP` を
+優先し、無ければ `X-Forwarded-For` の先頭を使う。
+
+| 環境変数 | 既定 | 意味 |
+| --- | --- | --- |
+| `WEBFOSSIL_CREATE_RATE_HOURLY` | `5` | 同一送信元の作成上限（件/時）。`0` は無制限 |
+| `WEBFOSSIL_CREATE_RATE_DAILY` | `20` | 同一送信元の作成上限（件/日）。`0` は無制限 |
+| `WEBFOSSIL_CREATE_CONCURRENCY` | `2` | 作成処理全体の同時実行上限 |
+
+- 上限超過は HTTP `429`（`Retry-After` 付き、JSON の `error` は `rate_limited`）。
+  MCP / A2A ではツールエラーとして返る。
+- 同一URLは30分以内なら作り直さず既存の魚拓を返す（この場合、削除トークンは
+  発行しない）。クールダウン判定もレート枠を1件消費する。
+- レートの記録はメモリ上のみ（再起動でリセット）。
+
 ### 時刻の扱い
 
 - 画面（一覧・履歴チップ・魚拓の上部バー）は `--tz` のタイムゾーンで表示し、ラベルを添える

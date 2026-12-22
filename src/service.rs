@@ -59,6 +59,76 @@ fn resource_concurrency() -> usize {
         .unwrap_or(RESOURCE_CONCURRENCY)
 }
 
+/// 作成の乱用対策の既定値。魚拓1件の作成は取得に10〜70秒かかり素材も大きいので、
+/// 無認証の作成経路は送信元ごとの上限が無いと簡単に食い潰される。
+/// いずれも環境変数で調整できる（0 は無制限。常設では既定値を使う）。
+pub const CREATE_RATE_HOURLY: usize = 5;
+pub const CREATE_RATE_DAILY: usize = 20;
+/// 作成処理そのものの同時実行数。取得と描画が重いので小さく絞る。
+pub const CREATE_CONCURRENCY: usize = 2;
+/// 同一 URL を作り直してよい間隔。これより新しい魚拓があれば作らずにそれを返す。
+pub const CREATE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn create_rate_hourly() -> usize {
+    env_usize("WEBFOSSIL_CREATE_RATE_HOURLY", CREATE_RATE_HOURLY, 0, 100_000)
+}
+
+fn create_rate_daily() -> usize {
+    env_usize("WEBFOSSIL_CREATE_RATE_DAILY", CREATE_RATE_DAILY, 0, 1_000_000)
+}
+
+fn create_concurrency() -> usize {
+    env_usize("WEBFOSSIL_CREATE_CONCURRENCY", CREATE_CONCURRENCY, 1, 16)
+}
+
+/// 作成レートの上限に達した。routes 側で 429 に変換する。
+#[derive(Debug)]
+pub struct RateLimited {
+    /// 再試行してよい目安（秒）。
+    pub retry_after: u64,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "作成が集中しています。{} 秒ほど待ってから再試行してください",
+            self.retry_after
+        )
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// レート判定の本体。stamps は古い順で、24時間より古いものは含めない前提。
+/// 問題なければ Ok、上限に達していれば再試行までの秒数を Err で返す。
+fn rate_decision(stamps: &[Instant], now: Instant, hourly: usize, daily: usize) -> Result<(), u64> {
+    if hourly > 0 {
+        let in_hour: Vec<Instant> = stamps
+            .iter()
+            .copied()
+            .filter(|t| now.duration_since(*t) < Duration::from_secs(3600))
+            .collect();
+        if in_hour.len() >= hourly {
+            let wait = Duration::from_secs(3600) - now.duration_since(in_hour[0]);
+            return Err(wait.as_secs().max(1));
+        }
+    }
+    if daily > 0 && stamps.len() >= daily {
+        let wait = Duration::from_secs(86400) - now.duration_since(stamps[0]);
+        return Err(wait.as_secs().max(1));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct PageData {
     pub meta: ArchiveMeta,
@@ -75,6 +145,13 @@ pub struct AppState {
     /// yt-dlp に渡す proxy（指定が無ければ None）。
     pub proxy: Option<String>,
     pub cache: DashMap<String, (Instant, Arc<PageData>)>,
+    /// 作成処理の同時実行上限（重い取得・描画を直列に近づける）。
+    pub create_sem: tokio::sync::Semaphore,
+    /// 送信元ごとの作成試行の時刻列（レート制限用。24時間で掃除する）。
+    pub create_rate: DashMap<String, std::sync::Mutex<Vec<Instant>>>,
+    /// レート上限（1時間あたり／1日あたり。0 は無制限）。
+    pub rate_hourly: usize,
+    pub rate_daily: usize,
 }
 
 impl AppState {
@@ -90,6 +167,10 @@ impl AppState {
             base,
             proxy,
             cache: DashMap::new(),
+            create_sem: tokio::sync::Semaphore::new(create_concurrency()),
+            create_rate: DashMap::new(),
+            rate_hourly: create_rate_hourly(),
+            rate_daily: create_rate_daily(),
         });
         backfill_index(&state).await;
         refresh_stored_chrome(&state).await;
@@ -236,15 +317,72 @@ pub fn normalize_input(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+impl AppState {
+    /// 作成1件分のレート枠を消費する。上限に達していたら RateLimited を返す。
+    /// 失敗した作成も数える（壊れた URL の連投で枠をすり抜けさせない）。
+    pub fn check_create_rate(&self, source: &str) -> Result<()> {
+        let now = Instant::now();
+        // 送信元の記録が増えすぎたら、24時間動きの無いものを捨てる。
+        if self.create_rate.len() > 4096 {
+            self.create_rate.retain(|_, v| {
+                let v = v.lock().unwrap();
+                v.last()
+                    .map(|t| now.duration_since(*t) < Duration::from_secs(86400))
+                    .unwrap_or(false)
+            });
+        }
+        let slot = self
+            .create_rate
+            .entry(source.to_string())
+            .or_insert_with(|| std::sync::Mutex::new(Vec::new()));
+        let mut stamps = slot.lock().unwrap();
+        stamps.retain(|t| now.duration_since(*t) < Duration::from_secs(86400));
+        match rate_decision(&stamps, now, self.rate_hourly, self.rate_daily) {
+            Ok(()) => {
+                stamps.push(now);
+                Ok(())
+            }
+            Err(retry_after) => Err(RateLimited {
+                retry_after: retry_after.max(1),
+            }
+            .into()),
+        }
+    }
+}
+
+/// 同一 URL の魚拓がクールダウン内にあれば、その最新を返す（作り直さない）。
+async fn fresh_duplicate(state: &AppState, url: &Url) -> Result<Option<ArchiveMeta>> {
+    let key = util::url_key(url.as_str());
+    let (_, items) = state.db.list_by_url_with_total(&key, 1, 0).await?;
+    let now = util::now_ts();
+    Ok(items.into_iter().next().filter(|m| {
+        m.created_at <= now && now - m.created_at < CREATE_COOLDOWN.as_secs() as i64
+    }))
+}
+
 /// ボランティアの拡張が自分のログイン済みブラウザで描いた頁を受け取り、魚拓にする。
 /// cookie は素材取得のその場限りで使い、保存も出力もしない（値はログにも出さない）。
 pub async fn create_from_upload(
     state: &Arc<AppState>,
+    source: &str,
     raw_url: &str,
     html: String,
     cookies: Vec<UpCookie>,
 ) -> Result<ArchiveOutcome> {
+    state.check_create_rate(source)?;
     let url = normalize_input(raw_url)?;
+    if let Some(meta) = fresh_duplicate(state, &url).await? {
+        eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
+        return Ok(ArchiveOutcome {
+            meta,
+            token: String::new(),
+        });
+    }
+    let _slot = state
+        .create_sem
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
     if html.trim().is_empty() {
         bail!("拡張から HTML が届いていません");
     }
@@ -278,11 +416,29 @@ pub async fn create_from_upload(
     .await
 }
 
-pub async fn create_archive(state: &Arc<AppState>, raw_url: &str, mode: &str) -> Result<ArchiveOutcome> {
+pub async fn create_archive(
+    state: &Arc<AppState>,
+    source: &str,
+    raw_url: &str,
+    mode: &str,
+) -> Result<ArchiveOutcome> {
+    state.check_create_rate(source)?;
     // 速さ優先（mode=quick）は保存の形は snapshot と同じで、描き方だけを詰める。
     let quick = mode == "quick";
     let mode = if mode == "text" { "text" } else { "snapshot" };
     let url = normalize_input(raw_url)?;
+    if let Some(meta) = fresh_duplicate(state, &url).await? {
+        eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
+        return Ok(ArchiveOutcome {
+            meta,
+            token: String::new(),
+        });
+    }
+    let _slot = state
+        .create_sem
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
     let started = Instant::now();
 
     // Chrome の起動と接続は素の HTML の取得と独立なので、取得の裏で始めておく。
@@ -2150,10 +2306,31 @@ pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_rewrites, document_class_attr, prefer};
+    use super::{apply_rewrites, document_class_attr, prefer, rate_decision};
     use kuchiki::traits::TendrilSink;
     use reqwest::Url;
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rate_decision_enforces_hourly_and_daily() {
+        let now = Instant::now();
+        let ago = |secs: u64| now - Duration::from_secs(secs);
+        // 枠内なら通す。
+        assert!(rate_decision(&[ago(60), ago(120)], now, 5, 20).is_ok());
+        // 1時間に5件で上限。最古の枠が空くまでの秒数を返す。
+        let five: Vec<Instant> = (0..5).map(|i| ago(600 - i * 10)).collect();
+        let err = rate_decision(&five, now, 5, 20).unwrap_err();
+        assert!((3000..=3600).contains(&err), "再試行秒数が妥当: {err}");
+        // 1時間より古い記録は時間枠に入らない。
+        let old: Vec<Instant> = (0..5).map(|_| ago(3700)).collect();
+        assert!(rate_decision(&old, now, 5, 20).is_ok());
+        // 日次上限（24時間以内の記録が前提）。
+        let twenty: Vec<Instant> = (0..20).map(|i| ago(7200 + i)).collect();
+        assert!(rate_decision(&twenty, now, 5, 20).is_err());
+        // 0 は無制限。
+        assert!(rate_decision(&twenty, now, 0, 0).is_ok());
+    }
 
     // 早期 navigate は「前回描いたホスト」でだけ効かせる。配線が外れると、
     // 先読みした Chrome が頁を開かないまま、素の HTML を待って損をする。

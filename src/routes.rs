@@ -170,6 +170,62 @@ fn page_response(status: StatusCode, html: String) -> Response {
         .into_response()
 }
 
+/// 作成レート制限の送信元キー。本番は Cloudflare 経由なので CF-Connecting-IP を最優先し、
+/// 無ければ X-Forwarded-For の先頭、それも無ければ unknown にまとめる（値はログに出さない）。
+fn client_source(headers: &HeaderMap) -> String {
+    if let Some(v) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            return format!("ip:{v}");
+        }
+    }
+    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = v.split(',').next() {
+            let first = first.trim();
+            if !first.is_empty() {
+                return format!("ip:{first}");
+            }
+        }
+    }
+    "ip:unknown".to_string()
+}
+
+/// 作成エラーを HTTP 応答に変える共通処理。レート超過は 429 + Retry-After で返す。
+/// それ以外は呼び出し側の従来どおり（JSON は error_code、HTML はエラー頁）。
+fn create_error_response(e: &anyhow::Error, json_error_code: Option<&str>, fallback_body: String) -> Response {
+    if let Some(rl) = e.downcast_ref::<service::RateLimited>() {
+        let retry = rl.retry_after.max(1);
+        let msg = format!("作成が集中しています。{retry} 秒ほど待ってから再試行してください。");
+        let mut res = if json_error_code.is_some() {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "rate_limited", "message": msg, "retry_after": retry })),
+            )
+                .into_response()
+        } else {
+            page_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                templates::error("429 Too Many Requests", &msg),
+            )
+        };
+        if let Ok(v) = HeaderValue::from_str(&retry.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return res;
+    }
+    match json_error_code {
+        Some(code) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": code, "message": fallback_body })),
+        )
+            .into_response(),
+        None => page_response(
+            StatusCode::BAD_GATEWAY,
+            templates::error("取得できませんでした", &fallback_body),
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 struct ListQ {
     limit: Option<usize>,
@@ -284,7 +340,7 @@ async fn not_found() -> Response {
 ///
 /// /<url> は毎回取り直し、/a/<url> は同じ URL の魚拓が既にあれば最新へ送る
 /// （/a/{id} と同じ「開く」意味になる）。成功時はどちらも /a/{id} へ 302。
-async fn catch_all(State(st): State<Arc<service::AppState>>, uri: Uri) -> Response {
+async fn catch_all(State(st): State<Arc<service::AppState>>, headers: HeaderMap, uri: Uri) -> Response {
     let self_origin = origin_of(&st.base);
     let (url, wants_existing) = match unwrap_pasted_url(uri.path(), uri.query(), &self_origin) {
         Some(v) => v,
@@ -298,15 +354,13 @@ async fn catch_all(State(st): State<Arc<service::AppState>>, uri: Uri) -> Respon
             }
         }
     }
-    match service::create_archive(&st, &url, "snapshot").await {
+    let source = client_source(&headers);
+    match service::create_archive(&st, &source, &url, "snapshot").await {
         Ok(out) => redirect_to(&format!("/a/{}", out.meta.id)),
         Err(e) => {
             // 失敗の理由を後から追えるように必ず1行残す（403 の原因調査が毎回盲探しになる）。
             eprintln!("[webfossil] 取得できませんでした: {url} — {e:#}");
-            page_response(
-                StatusCode::BAD_GATEWAY,
-                templates::error("取得できませんでした", &format!("{e:#}")),
-            )
+            create_error_response(&e, None, format!("{e:#}"))
         }
     }
 }
@@ -463,17 +517,22 @@ fn wants_redirect(go: &str) -> bool {
     go == "1"
 }
 
-async fn create_form(State(st): State<Arc<service::AppState>>, Form(f): Form<FormIn>) -> Response {
+async fn create_form(
+    State(st): State<Arc<service::AppState>>,
+    headers: HeaderMap,
+    Form(f): Form<FormIn>,
+) -> Response {
     let mode = if f.mode.is_empty() { "snapshot" } else { &f.mode };
-    match service::create_archive(&st, &f.url, mode).await {
-        Ok(out) if wants_redirect(&f.go) => redirect_to(&format!("/a/{}", out.meta.id)),
+    let source = client_source(&headers);
+    match service::create_archive(&st, &source, &f.url, mode).await {
+        // クールダウンで既存の魚拓が返った場合（トークンなし）は、その魚拓へ送る。
+        Ok(out) if wants_redirect(&f.go) || out.token.is_empty() => {
+            redirect_to(&format!("/a/{}", out.meta.id))
+        }
         Ok(out) => page_response(StatusCode::CREATED, templates::created(&out.meta, &out.token, &st.base)),
         Err(e) => {
             eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", f.url);
-            page_response(
-                StatusCode::BAD_GATEWAY,
-                templates::error("取得できませんでした", &format!("{e:#}")),
-            )
+            create_error_response(&e, None, format!("{e:#}"))
         }
     }
 }
@@ -796,9 +855,14 @@ struct ApiIn {
     mode: String,
 }
 
-async fn create_api(State(st): State<Arc<service::AppState>>, Json(input): Json<ApiIn>) -> Response {
+async fn create_api(
+    State(st): State<Arc<service::AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<ApiIn>,
+) -> Response {
     let mode = if input.mode.is_empty() { "snapshot" } else { &input.mode };
-    match service::create_archive(&st, &input.url, mode).await {
+    let source = client_source(&headers);
+    match service::create_archive(&st, &source, &input.url, mode).await {
         Ok(out) => {
             let meta = &out.meta;
             let body = json!({
@@ -821,11 +885,7 @@ async fn create_api(State(st): State<Arc<service::AppState>>, Json(input): Json<
         Err(e) => {
             // 失敗の理由を後から追えるように必ず1行残す（403 の原因調査が毎回盲探しになる）。
             eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", input.url);
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": "fetch_failed", "message": format!("{e:#}") })),
-            )
-                .into_response()
+            create_error_response(&e, Some("fetch_failed"), format!("{e:#}"))
         }
     }
 }
@@ -840,8 +900,13 @@ struct UploadIn {
 
 /// ボランティアの拡張が、自分のログイン済みブラウザで描いた頁をそのまま送ってくる受け口。
 /// cookie は素材取得のその場限りでしか使わず、保存もログ出力もしない。
-async fn capture_api(State(st): State<Arc<service::AppState>>, Json(input): Json<UploadIn>) -> Response {
-    match service::create_from_upload(&st, &input.url, input.html, input.cookies).await {
+async fn capture_api(
+    State(st): State<Arc<service::AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<UploadIn>,
+) -> Response {
+    let source = client_source(&headers);
+    match service::create_from_upload(&st, &source, &input.url, input.html, input.cookies).await {
         Ok(out) => {
             let meta = &out.meta;
             let body = json!({
@@ -863,11 +928,7 @@ async fn capture_api(State(st): State<Arc<service::AppState>>, Json(input): Json
         }
         Err(e) => {
             eprintln!("[webfossil] 拡張からの取り込みに失敗しました: {} — {e:#}", input.url);
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": "capture_failed", "message": format!("{e:#}") })),
-            )
-                .into_response()
+            create_error_response(&e, Some("capture_failed"), format!("{e:#}"))
         }
     }
 }
@@ -1287,6 +1348,7 @@ async fn mcp(
             .into_response()
         }
     };
+    let source = client_source(&headers);
     if let Some(items) = parsed.as_array() {
         if items.is_empty() {
             return Json(json!({
@@ -1298,7 +1360,7 @@ async fn mcp(
         }
         let mut out: Vec<Value> = Vec::new();
         for item in items {
-            if let Some(resp) = agent::mcp_handle(&st, item).await {
+            if let Some(resp) = agent::mcp_handle(&st, item, &source).await {
                 out.push(resp);
             }
         }
@@ -1307,7 +1369,7 @@ async fn mcp(
         }
         return Json(Value::Array(out)).into_response();
     }
-    match agent::mcp_handle(&st, &parsed).await {
+    match agent::mcp_handle(&st, &parsed, &source).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -1332,7 +1394,8 @@ async fn a2a(
             .into_response()
         }
     };
-    Json(agent::a2a_handle(&st, &parsed).await).into_response()
+    let source = client_source(&headers);
+    Json(agent::a2a_handle(&st, &parsed, &source).await).into_response()
 }
 
 #[cfg(test)]

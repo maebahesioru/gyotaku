@@ -637,7 +637,12 @@ fn require_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64, String)>
     }
 }
 
-async fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Value, (i64, String)> {
+async fn call_tool(
+    state: &Arc<AppState>,
+    name: &str,
+    args: &Value,
+    source: &str,
+) -> Result<Value, (i64, String)> {
     if !args.is_object() {
         return Err(invalid_param("arguments must be an object"));
     }
@@ -652,21 +657,26 @@ async fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Va
         "archive_url" => {
             let url = require_arg(args, "url")?.to_string();
             let mode = if arg("mode") == "text" { "text" } else { "snapshot" };
-            match service::create_archive(state, &url, mode).await {
+            match service::create_archive(state, source, &url, mode).await {
                 Ok(out) => {
                     let mut v = archive_json(&out.meta, &state.base);
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert("delete_token".to_string(), json!(out.token));
                     }
+                    let token_note = if out.token.is_empty() {
+                        "（30分以内の既存の魚拓を返しました。新規作成ではないため削除トークンはありません）".to_string()
+                    } else {
+                        format!("削除トークン（この一度きり）: {}", out.token)
+                    };
                     let body = format!(
-                        "保存しました: {}\nタイトル: {}\n読み取り: {}/a/{}\nMarkdown: {}/a/{}/markdown\n削除トークン（この一度きり）: {}\n\n{}",
+                        "保存しました: {}\nタイトル: {}\n読み取り: {}/a/{}\nMarkdown: {}/a/{}/markdown\n{}\n\n{}",
                         out.meta.url,
                         out.meta.title,
                         state.base,
                         out.meta.id,
                         state.base,
                         out.meta.id,
-                        out.token,
+                        token_note,
                         serde_json::to_string_pretty(&v).unwrap_or_default()
                     );
                     Ok(text_result(body))
@@ -733,7 +743,7 @@ fn mcp_requested_version(req: &Value) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-pub async fn mcp_handle(state: &Arc<AppState>, req: &Value) -> Option<Value> {
+pub async fn mcp_handle(state: &Arc<AppState>, req: &Value, source: &str) -> Option<Value> {
     let id = req.get("id").cloned()?;
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let requested_version = mcp_requested_version(req);
@@ -775,7 +785,7 @@ pub async fn mcp_handle(state: &Arc<AppState>, req: &Value) -> Option<Value> {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            call_tool(state, &name, &args).await
+            call_tool(state, &name, &args, source).await
         }
         _ => Err((-32601, format!("未知のmethod: {method}"))),
     };
@@ -844,7 +854,7 @@ pub fn find_id(text: &str) -> Option<String> {
     None
 }
 
-pub async fn a2a_handle(state: &Arc<AppState>, req: &Value) -> Value {
+pub async fn a2a_handle(state: &Arc<AppState>, req: &Value, source: &str) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let error = |code: i64, message: String| -> Value {
@@ -889,7 +899,7 @@ pub async fn a2a_handle(state: &Arc<AppState>, req: &Value) -> Value {
         .map(|s| s.to_string())
         .unwrap_or_else(util::new_id);
     let reply = if let Some(url) = find_url(&text) {
-        match service::create_archive(state, &url, "snapshot").await {
+        match service::create_archive(state, source, &url, "snapshot").await {
             Ok(out) => format!(
                 "保存しました。\nURL: {}\nタイトル: {}\nID: {}\nHTML: {}/a/{}\nMarkdown: {}/a/{}/markdown\nテキスト: {}/a/{}/text\n削除トークン: {}\n\n削除URLへ DELETE を送るときは Authorization: Bearer にこのトークンを使います。",
                 out.meta.url,

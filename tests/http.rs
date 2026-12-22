@@ -731,3 +731,40 @@ async fn archive_html_is_never_cached_by_the_browser() {
 }
 
 
+/// 作成のレート制限（同一送信元 5件/時）と同一URLクールダウンの配線。
+/// クールダウン中は既存の魚拓を返し、削除トークンは発行しない。
+#[tokio::test]
+async fn create_rate_limit_and_cooldown() {
+    let (app, dir) = app().await;
+    let cap = |url: &str| {
+        post_json(
+            "/api/v1/capture",
+            &serde_json::json!({
+                "url": url,
+                "html": "<html><head><title>t</title></head><body><p>hello</p></body></html>",
+            })
+            .to_string(),
+        )
+    };
+    // 1件目は作れる。
+    let (s, _, body) = send(&app, cap("https://example.com/rl-a")).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(!v1["delete_token"].as_str().unwrap_or_default().is_empty(), "{body}");
+    // 同一URLの再作成はクールダウン内: 既存を返し、トークンは空。
+    let (s, _, body) = send(&app, cap("https://example.com/rl-a")).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v1["id"], v2["id"], "同じ魚拓が返る: {body}");
+    assert_eq!(v2["delete_token"].as_str().unwrap_or_default(), "", "{body}");
+    // 残り3件で時間枠（既定5件/時）に達し、次の新規作成は 429。
+    for u in ["rl-b", "rl-c", "rl-d"] {
+        let (s, _, body) = send(&app, cap(&format!("https://example.com/{u}"))).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}: {body}");
+    }
+    let (s, h, body) = send(&app, cap("https://example.com/rl-e")).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("rate_limited"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_some(), "Retry-After が要る");
+    let _ = std::fs::remove_dir_all(dir);
+}
