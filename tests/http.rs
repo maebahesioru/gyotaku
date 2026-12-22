@@ -768,3 +768,212 @@ async fn create_rate_limit_and_cooldown() {
     assert!(h.get(header::RETRY_AFTER).is_some(), "Retry-After が要る");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 応答が遅い配信元。パスに /slow を含む要求だけ delay 待ってから返す
+/// （100秒超の作成が公開経由の応答上限で切れる弱点の再現用に、短い遅延で模す）。
+async fn slow_origin(delay: std::time::Duration) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.contains("/slow") {
+                    tokio::time::sleep(delay).await;
+                }
+                let html = "<html><head><title>slow page</title></head><body><p>のんびりした頁です</p></body></html>";
+                let res = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = sock.write_all(res.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+fn post_form(uri: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// ジョブが終わるまで状態APIを引く。終わらなければ None。
+async fn wait_job(app: &axum::Router, job_id: &str) -> Option<serde_json::Value> {
+    for _ in 0..300 {
+        let (s, _, body) = send(app, get(&format!("/api/v1/jobs/{job_id}"))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if matches!(v["status"].as_str(), Some("done") | Some("failed")) {
+            return Some(v);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    None
+}
+
+/// 非同期作成: 遅い頁でも受け付けは即座に返り（202）、作成は裏で完走する。
+/// 同期経路だと応答を待つ間に公開経由の上限で切れるケースの恒常対策。
+#[tokio::test]
+async fn async_create_accepts_immediately_and_completes_for_slow_page() {
+    let (app, dir) = app().await;
+    let port = slow_origin(std::time::Duration::from_secs(3)).await;
+    let url = format!("http://127.0.0.1:{port}/slow");
+
+    // 受け付けは配信元の遅延（3秒）を待たずに返る。
+    let started = std::time::Instant::now();
+    let (s, _, body) = send(
+        &app,
+        post_json(
+            "/api/v1/archives",
+            &serde_json::json!({ "url": url, "async": true }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "受け付けが作成完了まで待っている"
+    );
+    let accepted: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let job_id = accepted["job_id"].as_str().expect("job_id").to_string();
+    assert!(accepted["status_url"]
+        .as_str()
+        .unwrap_or_default()
+        .contains(&job_id));
+
+    // 状態APIで完了を確認する。魚拓と削除トークンが同期応答と同じ形で入る。
+    let done = wait_job(&app, &job_id).await.expect("ジョブが終わらない");
+    assert_eq!(done["status"], "done", "{done}");
+    let archive_id = done["archive"]["id"].as_str().expect("archive id").to_string();
+    assert!(
+        !done["archive"]["delete_token"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "{done}"
+    );
+    // できた魚拓が実際に読める。
+    let (s, _, body) = send(&app, get(&format!("/a/{archive_id}"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("のんびりした頁です"), "{body}");
+
+    // 同一URLの再受け付けはクールダウン: ジョブは即完了で既存を返し、トークンは空。
+    let (s, _, body) = send(
+        &app,
+        post_json(
+            "/api/v1/archives",
+            &serde_json::json!({ "url": url, "async": true }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let again: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let again_id = again["job_id"].as_str().expect("job_id").to_string();
+    let done2 = wait_job(&app, &again_id).await.expect("ジョブが終わらない");
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(done2["archive"]["id"], archive_id, "{done2}");
+    assert_eq!(
+        done2["archive"]["delete_token"].as_str().unwrap_or_default(),
+        "",
+        "{done2}"
+    );
+
+    // 無いジョブは 404。
+    let (s, _, _) = send(&app, get("/api/v1/jobs/no-such-job")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// フォームの非同期指定: 状態頁へ送られ、未完了の間は自動更新つきで表示される。
+#[tokio::test]
+async fn async_form_redirects_to_status_page() {
+    let (app, dir) = app().await;
+    let port = slow_origin(std::time::Duration::from_secs(3)).await;
+    let form = format!(
+        "url={}&async=1",
+        urlencoding(&format!("http://127.0.0.1:{port}/slow-form"))
+    );
+    let (s, h, _) = send(&app, post_form("/archive", &form)).await;
+    assert_eq!(s, StatusCode::FOUND);
+    let loc = h
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.starts_with("/jobs/"), "{loc}");
+    // 作成中は自動更新つきの状態頁。
+    let (s, _, body) = send(&app, get(&loc)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("作成中"), "{body}");
+    assert!(body.contains("http-equiv='refresh'"), "{body}");
+    // 完了後は状態頁が魚拓へのリンクを出す。
+    let job_id = loc.trim_start_matches("/jobs/");
+    let done = wait_job(&app, job_id).await.expect("ジョブが終わらない");
+    assert_eq!(done["status"], "done", "{done}");
+    let (s, _, body) = send(&app, get(&loc)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("保存しました"), "{body}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 非同期でも受け付け時点でレート制限が効く（裏で走る分だけ枠をすり抜けさせない）。
+#[tokio::test]
+async fn async_create_rate_limit_applies_at_acceptance() {
+    let (app, dir) = app().await;
+    let cap = |url: &str| {
+        post_json(
+            "/api/v1/capture",
+            &serde_json::json!({
+                "url": url,
+                "html": "<html><head><title>t</title></head><body><p>hello</p></body></html>",
+            })
+            .to_string(),
+        )
+    };
+    for u in ["aa", "ab", "ac", "ad", "ae"] {
+        let (s, _, body) = send(&app, cap(&format!("https://example.com/{u}"))).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}: {body}");
+    }
+    let (s, h, body) = send(
+        &app,
+        post_json(
+            "/api/v1/archives",
+            &serde_json::json!({ "url": "https://example.com/af", "async": true }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(body.contains("rate_limited"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_some(), "Retry-After が要る");
+    let _ = std::fs::remove_dir_all(dir);
+}

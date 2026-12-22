@@ -52,7 +52,7 @@ pub fn llms_txt(base: &str) -> String {
     let mut o = String::new();
     o.push_str("# 魚拓 / webfossil\n\n");
     o.push_str("> Webページの現在の見た目を取得して保存する読み取り専用アーカイブ。保存した複製から外部への通信は遮断され、依頼元のIP・User-Agent・Refererは保存しない。\n\n");
-    o.push_str("使い方: POST /api/v1/archives に {\"url\":\"https://example.com\"} を送ると id と delete_token が返る。読むのは GET /a/{id}（HTML）・/a/{id}/markdown・/a/{id}/text、消すのは DELETE /api/v1/archives/{id} に Authorization: Bearer <delete_token>。エージェントからは MCP (POST /mcp) と A2A (POST /a2a) も使える。\n\n");
+    o.push_str("使い方: POST /api/v1/archives に {\"url\":\"https://example.com\"} を送ると id と delete_token が返る。読むのは GET /a/{id}（HTML）・/a/{id}/markdown・/a/{id}/text、消すのは DELETE /api/v1/archives/{id} に Authorization: Bearer <delete_token>。エージェントからは MCP (POST /mcp) と A2A (POST /a2a) も使える。作成に時間がかかるページは {\"url\":\"…\",\"async\":true}（または Prefer: respond-async）で受け付けだけを 202 で受け取り、GET /api/v1/jobs/{job_id} で完了を確認する。\n\n");
     o.push_str("制約: 対象は http/https のHTMLのみでJavaScriptは実行しない。本文 8MiB、素材 512点・計64MiBまで（1点あたり8MiBまで）。delete_token は作成時の応答にしか現れず、サーバは SHA-256 だけを保存する。保存した複製は noindex, nofollow。\n\n");
     o.push_str("## ドキュメント\n\n");
     o.push_str(&format!("- [OpenAPI 3.1]({base}/openapi.json): 全エンドポイントの入出力定義\n"));
@@ -90,6 +90,7 @@ pub fn llms_full_txt(base: &str) -> String {
         " \"delete_token\":\"q7Vv1mR2pS8nL4xT6yB0cD3eF5gH9jK1mNpQrStUvWx\"}",
     ]));
     o.push_str("\ndelete_token はこの応答にしか現れない。忘れると削除も更新もできない。\n\n");
+    o.push_str("非同期作成: 作成が100秒を超えると公開経由の応答上限で切れてしまうため、{\"async\":true} を付けると 202 と job_id が返り、実作業は裏で続く。GET /api/v1/jobs/{job_id} の status が done になると archive（id と delete_token を含む）が入る。failed の場合は message に理由が入る。ジョブは最長24時間だけ保持される。\n\n");
     o.push_str("### 2. 読む\n\n");
     o.push_str(&format!("- GET {base}/a/{{id}} … 保存したHTML。外部通信はCSPで遮断済み。Accept: text/markdown でMarkdown、Accept: text/plain でプレーンテキストを返す（Vary: Accept）\n"));
     o.push_str(&format!("- GET {base}/a/{{id}}/markdown … Markdown（常にMarkdown）\n"));
@@ -133,8 +134,21 @@ pub fn openapi(base: &str) -> Value {
                     },
                     "responses": {
                         "201": { "description": "作成した", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateResponse" } } } },
+                        "202": { "description": "非同期作成を受け付けた（async: true のとき）。job_id と status_url が返る", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobAccepted" } } } },
                         "400": { "description": "URLが不正" },
+                        "429": { "description": "作成レート上限（送信元ごと 5件/時・20件/日）。Retry-After 付き" },
                         "502": { "description": "取得に失敗" }
+                    }
+                }
+            },
+            "/api/v1/jobs/{job_id}": {
+                "get": {
+                    "operationId": "getCreateJob",
+                    "summary": "非同期作成ジョブの状態を見る",
+                    "parameters": [{ "name": "job_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "responses": {
+                        "200": { "description": "ジョブの状態。status は queued / running / done / failed。done では archive に作成結果（delete_token を含む）が入る", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateJob" } } } },
+                        "404": { "description": "無い（保持期間・最長24時間を過ぎた場合も含む）" }
                     }
                 }
             },
@@ -239,7 +253,31 @@ pub fn openapi(base: &str) -> Value {
                     "required": ["url"],
                     "properties": {
                         "url": { "type": "string", "format": "uri", "maxLength": 4096 },
-                        "mode": { "type": "string", "enum": ["snapshot", "text"], "default": "snapshot" }
+                        "mode": { "type": "string", "enum": ["snapshot", "text"], "default": "snapshot" },
+                        "async": { "type": "boolean", "default": false, "description": "true なら受け付けだけを 202 で返し、作成は裏で続ける（Prefer: respond-async でも可）" }
+                    }
+                },
+                "JobAccepted": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "status": { "type": "string", "enum": ["queued"] },
+                        "status_url": { "type": "string", "format": "uri" }
+                    }
+                },
+                "CreateJob": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "mode": { "type": "string" },
+                        "status": { "type": "string", "enum": ["queued", "running", "done", "failed"] },
+                        "created_at": { "type": "string", "format": "date-time" },
+                        "finished_at": { "type": "string", "format": "date-time" },
+                        "status_url": { "type": "string", "format": "uri" },
+                        "archive": { "$ref": "#/components/schemas/CreateResponse" },
+                        "error": { "type": "string" },
+                        "message": { "type": "string" }
                     }
                 },
                 "CreateResponse": {

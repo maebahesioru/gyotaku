@@ -1,4 +1,5 @@
 use crate::db::{ArchiveMeta, SearchHit};
+use crate::service::{CreateJob, JobStatus};
 use crate::util;
 
 /* 外枠（ヘッダー・一覧・フッター）の CSS は丸ごと @layer g-chrome に入れる。
@@ -184,15 +185,26 @@ video[data-gyotaku-media]::-webkit-media-controls{display:none!important}
 [data-gy-play],[data-gy-mute],[data-gy-full],[data-gy-seek],[data-gy-vol]{cursor:pointer}"#;
 
 pub fn layout(title: &str, inner: &str) -> String {
+    layout_head(title, "", inner)
+}
+
+/// 数秒ごとに自動で開き直す頁（ジョブ状態頁用）。JS は使わない（UI の CSP が script を禁じている）。
+pub fn layout_refresh(title: &str, inner: &str, seconds: u32) -> String {
+    let head = format!("<meta http-equiv='refresh' content='{seconds}'>\n");
+    layout_head(title, &head, inner)
+}
+
+fn layout_head(title: &str, extra_head: &str, inner: &str) -> String {
     format!(
         "<!doctype html>
 <html lang='ja'><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
 <meta name='robots' content='noindex,nofollow,noarchive'>
-<title>{}</title><link rel='stylesheet' href='/style.css'></head>
+{extra}<title>{}</title><link rel='stylesheet' href='/style.css'></head>
 <body class='g-app'><div class='g-wrap'>{}</div></body></html>",
         util::escape(title),
-        inner
+        inner,
+        extra = extra_head
     )
 }
 
@@ -337,7 +349,7 @@ fn privacy_section() -> &'static str {
 
 fn agent_section() -> &'static str {
     r#"<div class='g-sec'><h2>エージェントから使う</h2>
-<p>POST /api/v1/archives に {"url":"https://example.com"} を送ると、複製のIDと削除トークンが返ります。</p>
+<p>POST /api/v1/archives に {"url":"https://example.com"} を送ると、複製のIDと削除トークンが返ります。時間がかかるページは {"url":"…","async":true} と送ると受け付け（202とjob_id）だけが返り、GET /api/v1/jobs/{job_id} で完了を確認できます。</p>
 <p>GET /api/v1/search?q=語 で保存済みの魚拓を検索でき、GET /api/v1/archives で新しい順の一覧を取れます。</p>
 <p>MCPを話すクライアントは POST /mcp に接続すると archive_url / get_archive / read_archive / delete_archive の4つを使えます。検索と一覧は GET /api/v1/search と GET /api/v1/archives です。</p>
 </div>"#
@@ -354,6 +366,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <div class='g-modes'>
 <label><input type='radio' name='mode' value='snapshot' checked> 見た目ごと保存</label>
 <label><input type='radio' name='mode' value='text'> 本文だけ保存</label>
+<label><input type='checkbox' name='async' value='1'> 時間がかかるページ用（受け付けだけ先に返し、完了を待つ）</label>
 </div>
 </form>
 <form class='g-form g-search' method='get' action='/search'>
@@ -522,6 +535,69 @@ pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
         token = util::escape(token)
     );
     layout("保存しました — WebFossil", &inner)
+}
+
+/// 非同期作成の状態頁。未完了なら5秒ごとに自動更新し、完了したら
+/// 作成完了頁と同じ情報（魚拓へのリンクと削除トークン）を出す。
+pub fn job_status(job: &CreateJob, base: &str) -> String {
+    let url = util::escape(&job.url);
+    let head = "<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>";
+    match job.status {
+        JobStatus::Queued | JobStatus::Running => {
+            let state = if job.status == JobStatus::Queued {
+                "受け付けました。同時実行枠の空きを待っています。"
+            } else {
+                "取得しています。重いページでは100秒以上かかることがあります。"
+            };
+            let inner = format!(
+                r#"{head}
+<p class='g-lead'>作成中です。この頁は自動で更新されます。</p>
+<div class='g-card'>
+<div class='g-rowline'><span>元のURL</span><span class='g-mono'><a href='{url}' target='_blank' rel='noopener noreferrer nofollow'>{url}</a></span></div>
+<div class='g-rowline'><span>状態</span><span>{state}</span></div>
+</div>
+<div class='g-links'><a href='/jobs/{id}'>今すぐ更新</a><a href='/'>戻る</a></div>"#,
+                id = util::escape(&job.id)
+            );
+            layout_refresh("作成中 — WebFossil", &inner, 5)
+        }
+        JobStatus::Done => {
+            let Some(meta) = &job.meta else {
+                return layout(
+                    "作成中 — WebFossil",
+                    &format!("{head}<p class='g-lead'>状態を読み直しています。</p>"),
+                );
+            };
+            let mut page = created(meta, &job.token, base);
+            // 状態頁ではトークンをジョブが残る間（最長24時間）見返せるので、
+            // 作成完了頁の「二度と表示されません」は実態に合わせて差し替える。
+            // クールダウンで既存が返った場合（トークンなし）はその旨を出す。
+            let note = if job.token.is_empty() {
+                "同一URLの魚拓が新しかったため、作り直さず既存の魚拓を返しました（削除トークンは発行されません）。"
+            } else {
+                "このジョブが残っている間（最長24時間）は、この頁でトークンを確認できます。"
+            };
+            page = page.replace(
+                "<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>",
+                &format!("<p class='g-warn'>{note}</p>"),
+            );
+            page
+        }
+        JobStatus::Failed => {
+            let msg = job.error.as_deref().unwrap_or("取得に失敗しました");
+            let inner = format!(
+                r#"{head}
+<p class='g-lead'>取得できませんでした。</p>
+<div class='g-card'>
+<div class='g-rowline'><span>元のURL</span><span class='g-mono'><a href='{url}' target='_blank' rel='noopener noreferrer nofollow'>{url}</a></span></div>
+<div class='g-rowline'><span>理由</span><span>{}</span></div>
+</div>
+<div class='g-links'><a href='/'>戻る</a><a href='/recent'>履歴</a></div>"#,
+                util::escape(msg)
+            );
+            layout("取得できませんでした — WebFossil", &inner)
+        }
+    }
 }
 
 pub fn deleted(id: &str) -> String {

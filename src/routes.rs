@@ -37,6 +37,8 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/a/{id}/delete", get(delete_page).post(delete_submit))
         .route("/r/{hash}", get(read_blob))
         .route("/api/v1/archives", get(list_api).post(create_api))
+        .route("/api/v1/jobs/{job_id}", get(job_api))
+        .route("/jobs/{job_id}", get(job_page))
         .route("/api/v1/search", get(search_api))
         .route("/api/v1/archives/{id}", get(get_api).delete(delete_api))
         .route("/api/v1/archives/{id}/resources", get(resources_api))
@@ -509,6 +511,9 @@ struct FormIn {
     /// ヘッダーの1行フォームから送られたとき "1"。作成頁を挟まず魚拓へ送る。
     #[serde(default)]
     go: String,
+    /// 非同期作成のチェックが入ったとき "1"。受け付けだけ返して状態頁へ送る。
+    #[serde(default, rename = "async")]
+    async_create: String,
 }
 
 /// ヘッダーの1行フォームから来たか（作成頁を挟まず、そのまま魚拓へ送る）。
@@ -524,6 +529,17 @@ async fn create_form(
 ) -> Response {
     let mode = if f.mode.is_empty() { "snapshot" } else { &f.mode };
     let source = client_source(&headers);
+    // 非同期指定: 受け付けだけ返し、自動更新される状態頁へ送る
+    // （100秒超の作成でも公開経由の応答上限に切られない）。
+    if f.async_create == "1" {
+        return match service::start_create_job(&st, &source, &f.url, mode).await {
+            Ok(job_id) => redirect_to(&format!("/jobs/{job_id}")),
+            Err(e) => {
+                eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", f.url);
+                create_error_response(&e, None, format!("{e:#}"))
+            }
+        };
+    }
     match service::create_archive(&st, &source, &f.url, mode).await {
         // クールダウンで既存の魚拓が返った場合（トークンなし）は、その魚拓へ送る。
         Ok(out) if wants_redirect(&f.go) || out.token.is_empty() => {
@@ -853,6 +869,21 @@ struct ApiIn {
     url: String,
     #[serde(default)]
     mode: String,
+    /// true なら非同期作成: 受け付け（202 + job_id）だけ返し、実作業は裏で走る。
+    #[serde(default, rename = "async")]
+    async_create: bool,
+}
+
+/// Prefer: respond-async が付いているか（RFC 7240）。
+fn prefers_async(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::HeaderName::from_static("prefer"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("respond-async"))
+        })
+        .unwrap_or(false)
 }
 
 async fn create_api(
@@ -862,6 +893,26 @@ async fn create_api(
 ) -> Response {
     let mode = if input.mode.is_empty() { "snapshot" } else { &input.mode };
     let source = client_source(&headers);
+    // 非同期指定: 作成が100秒を超えても公開経由の応答上限（約125秒）に
+    // 切られないよう、受け付けだけを 202 で返し、完了は /api/v1/jobs/{id} で見る。
+    if input.async_create || prefers_async(&headers) {
+        return match service::start_create_job(&st, &source, &input.url, mode).await {
+            Ok(job_id) => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "job_id": job_id,
+                    "status": "queued",
+                    "url": input.url,
+                    "status_url": format!("{}/api/v1/jobs/{}", st.base, job_id),
+                })),
+            )
+                .into_response(),
+            Err(e) => {
+                eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", input.url);
+                create_error_response(&e, Some("fetch_failed"), format!("{e:#}"))
+            }
+        };
+    }
     match service::create_archive(&st, &source, &input.url, mode).await {
         Ok(out) => {
             let meta = &out.meta;
@@ -887,6 +938,73 @@ async fn create_api(
             eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", input.url);
             create_error_response(&e, Some("fetch_failed"), format!("{e:#}"))
         }
+    }
+}
+
+/// ジョブの状態を JSON にする。完了時は同期作成の応答と同じ形で魚拓を含める。
+fn job_json(st: &service::AppState, job: &service::CreateJob) -> Value {
+    let mut body = json!({
+        "job_id": job.id,
+        "url": job.url,
+        "mode": job.mode,
+        "status": job.status.as_str(),
+        "created_at": util::rfc3339(job.created_at),
+        "status_url": format!("{}/api/v1/jobs/{}", st.base, job.id),
+    });
+    if let Some(fin) = job.finished_at {
+        body["finished_at"] = Value::String(util::rfc3339(fin));
+    }
+    match job.status {
+        service::JobStatus::Done => {
+            if let Some(meta) = &job.meta {
+                body["archive"] = json!({
+                    "id": meta.id,
+                    "url": meta.url,
+                    "final_url": meta.final_url,
+                    "title": meta.title,
+                    "mode": meta.mode,
+                    "status": meta.status,
+                    "size": meta.size,
+                    "resources": meta.resource_count,
+                    "created_at": util::rfc3339(meta.created_at),
+                    "archive_url": format!("{}/a/{}", st.base, meta.id),
+                    "markdown_url": format!("{}/a/{}/markdown", st.base, meta.id),
+                    "text_url": format!("{}/a/{}/text", st.base, meta.id),
+                    "delete_token": job.token,
+                });
+            }
+        }
+        service::JobStatus::Failed => {
+            body["error"] = Value::String("fetch_failed".to_string());
+            body["message"] = Value::String(
+                job.error.clone().unwrap_or_else(|| "取得に失敗しました".to_string()),
+            );
+        }
+        _ => {}
+    }
+    body
+}
+
+async fn job_api(State(st): State<Arc<service::AppState>>, AxPath(job_id): AxPath<String>) -> Response {
+    match service::get_job(&st, &job_id) {
+        Some(job) => Json(job_json(&st, &job)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_found", "message": "そのジョブは存在しません。" })),
+        )
+            .into_response(),
+    }
+}
+
+/// ブラウザ向けのジョブ状態頁。未完了なら自動更新（meta refresh）で
+/// 完了まで追い、完了したら魚拓と削除トークンを出す。
+async fn job_page(State(st): State<Arc<service::AppState>>, AxPath(job_id): AxPath<String>) -> Response {
+    match service::get_job(&st, &job_id) {
+        Some(job) => page_response(StatusCode::OK, templates::job_status(&job, &st.base)),
+        None => page_response(
+            StatusCode::NOT_FOUND,
+            templates::error("404 Not Found", "そのジョブは存在しません。"),
+        ),
     }
 }
 

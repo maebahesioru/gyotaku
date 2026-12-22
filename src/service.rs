@@ -152,6 +152,8 @@ pub struct AppState {
     /// レート上限（1時間あたり／1日あたり。0 は無制限）。
     pub rate_hourly: usize,
     pub rate_daily: usize,
+    /// 非同期作成ジョブの登録簿（メモリ上のみ。再起動で消える）。
+    pub jobs: DashMap<String, Arc<std::sync::Mutex<CreateJob>>>,
 }
 
 impl AppState {
@@ -171,6 +173,7 @@ impl AppState {
             create_rate: DashMap::new(),
             rate_hourly: create_rate_hourly(),
             rate_daily: create_rate_daily(),
+            jobs: DashMap::new(),
         });
         backfill_index(&state).await;
         refresh_stored_chrome(&state).await;
@@ -439,6 +442,17 @@ pub async fn create_archive(
         .acquire()
         .await
         .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
+    create_archive_body(state, &url, mode, quick).await
+}
+
+/// 作成の実作業（同時実行枠は呼び出し側が確保済み）。
+/// 同期経路（create_archive）と非同期ジョブの両方がここへ集まる。
+async fn create_archive_body(
+    state: &Arc<AppState>,
+    url: &Url,
+    mode: &str,
+    quick: bool,
+) -> Result<ArchiveOutcome> {
     let started = Instant::now();
 
     // Chrome の起動と接続は素の HTML の取得と独立なので、取得の裏で始めておく。
@@ -545,6 +559,179 @@ pub async fn create_archive(
         ms_draw,
     )
     .await
+}
+
+/// 非同期作成ジョブの状態。作成には100秒を超えることがあり、公開経由
+/// （Cloudflare の応答上限・約125秒）では同期待ちが 524 で切れて作成自体が
+/// 中断される。受け付けだけ先に返し、実作業は裏で走らせるための受け皿。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobStatus {
+    /// 受け付け済み。同時実行枠の空き待ち。
+    Queued,
+    /// 枠を確保して取得・保存の最中。
+    Running,
+    Done,
+    Failed,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Failed => "failed",
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self, JobStatus::Done | JobStatus::Failed)
+    }
+}
+
+#[derive(Clone)]
+pub struct CreateJob {
+    pub id: String,
+    pub url: String,
+    /// 正規化済みの保存形式（snapshot / text）。
+    pub mode: String,
+    pub status: JobStatus,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    /// 完了時の魚拓。クールダウンで既存が返った場合もここに入る（token は空）。
+    pub meta: Option<ArchiveMeta>,
+    /// 完了時に一度だけ発行される削除トークン。
+    pub token: String,
+    /// 失敗時の理由（利用者向けにそのまま見せてよい文）。
+    pub error: Option<String>,
+}
+
+/// ジョブの保持上限と保持時間。再起動で消えるメモリ上の記録なので、
+/// 終わったものをいつまでも抱えない。
+pub const JOB_KEEP: usize = 200;
+pub const JOB_TTL_SECS: i64 = 24 * 3600;
+
+/// 終わったジョブのうち、保持時間を超えたものと上限を超えた古いものを捨てる。
+fn prune_jobs(state: &AppState) {
+    let now = util::now_ts();
+    state.jobs.retain(|_, job| {
+        let job = job.lock().unwrap();
+        !(job.status.is_finished()
+            && job
+                .finished_at
+                .map(|t| now - t > JOB_TTL_SECS)
+                .unwrap_or(false))
+    });
+    if state.jobs.len() > JOB_KEEP {
+        let mut finished: Vec<(i64, String)> = state
+            .jobs
+            .iter()
+            .filter_map(|e| {
+                let job = e.value().lock().unwrap();
+                if job.status.is_finished() {
+                    Some((job.finished_at.unwrap_or(job.created_at), e.key().clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        finished.sort();
+        let excess = state.jobs.len() - JOB_KEEP;
+        for (_, id) in finished.into_iter().take(excess) {
+            state.jobs.remove(&id);
+        }
+    }
+}
+
+/// 非同期作成を受け付ける。レート判定・URL検証・クールダウン判定は
+/// 同期経路と同じものをこの場で済ませる（超過は RateLimited、形式不正は
+/// そのまま Err）ので、呼び出し側は従来どおりのエラー応答を返せる。
+/// 実作業は裏のタスクで走り、同時実行上限はそちらでも create_sem で守る。
+/// 戻り値はジョブID。
+pub async fn start_create_job(
+    state: &Arc<AppState>,
+    source: &str,
+    raw_url: &str,
+    mode: &str,
+) -> Result<String> {
+    state.check_create_rate(source)?;
+    let quick = mode == "quick";
+    let mode = if mode == "text" { "text" } else { "snapshot" };
+    let url = normalize_input(raw_url)?;
+    let id = util::new_id();
+    let now = util::now_ts();
+    let mut job = CreateJob {
+        id: id.clone(),
+        url: url.to_string(),
+        mode: mode.to_string(),
+        status: JobStatus::Queued,
+        created_at: now,
+        finished_at: None,
+        meta: None,
+        token: String::new(),
+        error: None,
+    };
+    // クールダウン内の同一URLは作り直さない。ジョブは完了状態で登録する
+    // （同期経路と同じく削除トークンは発行しない）。
+    if let Some(meta) = fresh_duplicate(state, &url).await? {
+        eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
+        job.status = JobStatus::Done;
+        job.finished_at = Some(now);
+        job.meta = Some(meta);
+        state
+            .jobs
+            .insert(id.clone(), Arc::new(std::sync::Mutex::new(job)));
+        prune_jobs(state);
+        return Ok(id);
+    }
+    let slot = Arc::new(std::sync::Mutex::new(job));
+    state.jobs.insert(id.clone(), slot.clone());
+    prune_jobs(state);
+    eprintln!("[webfossil] 非同期作成を受け付けました: {url}（ジョブ {id}）");
+    let st = state.clone();
+    tokio::spawn(async move {
+        // 枠が空くまでは queued のまま待つ（ワーカー側でも同時実行上限を維持）。
+        let permit = match st.create_sem.acquire().await {
+            Ok(p) => p,
+            Err(_) => {
+                let mut job = slot.lock().unwrap();
+                job.status = JobStatus::Failed;
+                job.finished_at = Some(util::now_ts());
+                job.error = Some("作成の同時実行枠が閉じています".to_string());
+                return;
+            }
+        };
+        {
+            let mut job = slot.lock().unwrap();
+            job.status = JobStatus::Running;
+        }
+        let out = create_archive_body(&st, &url, mode, quick).await;
+        drop(permit);
+        let mut job = slot.lock().unwrap();
+        job.finished_at = Some(util::now_ts());
+        match out {
+            Ok(out) => {
+                eprintln!("[webfossil] 非同期作成が完了しました: {url} -> {}", out.meta.id);
+                job.status = JobStatus::Done;
+                job.token = out.token;
+                job.meta = Some(out.meta);
+            }
+            Err(e) => {
+                eprintln!("[webfossil] 非同期作成に失敗しました: {url} — {e:#}");
+                job.status = JobStatus::Failed;
+                job.error = Some(format!("{e:#}"));
+            }
+        }
+    });
+    Ok(id)
+}
+
+/// ジョブの現在状態の写しを返す。無ければ None。
+pub fn get_job(state: &AppState, id: &str) -> Option<CreateJob> {
+    state
+        .jobs
+        .get(id)
+        .map(|slot| slot.lock().unwrap().clone())
 }
 
 /// 取得済みの HTML から魚拓を仕上げる共通部分（通常取得とボランティア拡張の受け取りで共用）。
