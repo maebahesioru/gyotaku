@@ -943,9 +943,14 @@ const SCRIPT: &str = r##"
   var backdropRuns = 0;
   function paintBackdrop() {
     var gp = doc.querySelector('.g-page');
-    if (!gp || gp.getAttribute('data-gy-bgfix') === '1') { return; }
+    if (!gp) { return; }
     var cs = window.getComputedStyle(gp);
-    if (!cs || cs.backgroundColor !== 'rgba(0, 0, 0, 0)') { return; }
+    if (!cs) { return; }
+    if (cs.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+      spreadBackdrop(cs.backgroundColor);
+      return;
+    }
+    if (gp.getAttribute('data-gy-bgfix') === '1') { return; }
     backdropRuns++;
     if (backdropRuns > 5) { return; }
     var decl = '', prop = '';
@@ -978,6 +983,22 @@ const SCRIPT: &str = r##"
     if (!resolved || resolved === 'rgba(0, 0, 0, 0)') { return; }
     gp.style.setProperty('background-color', resolved, 'important');
     gp.setAttribute('data-gy-bgfix', '1');
+    spreadBackdrop(resolved);
+  }
+  // .g-page の箱より中身が縦にはみ出す頁（アプリ型サイトの仮想リスト等）
+  // では、はみ出した部分は html/body の地色で塗られる。両方が透明なまま
+  // .g-page にだけ地色があると、白地に淡色文字になって読めない
+  // （Bluesky 実測: アプリ root が取得時の画面高さで止まり、下部が白地）。
+  // 頁の地色をルートへも広げ、はみ出し部分も同じ色で塗る。
+  function spreadBackdrop(color) {
+    var de = doc.documentElement;
+    if (de && window.getComputedStyle(de).backgroundColor === 'rgba(0, 0, 0, 0)') {
+      de.style.setProperty('background-color', color, 'important');
+    }
+    var bd = doc.body;
+    if (bd && window.getComputedStyle(bd).backgroundColor === 'rgba(0, 0, 0, 0)') {
+      bd.style.setProperty('background-color', color, 'important');
+    }
   }
   // ライブの html{font-size:62.5%} のような rem 基底はスコープ時に .g-page へ
   // 写ってしまい、配信側のルート (16px) では rem 寸法が全部ずれる（Twitch 実測
@@ -2173,6 +2194,7 @@ mod tests {
         assert!(SCRIPT.contains("function fixRootFs()"), "rem 基底の補正が無い");
         assert!(SCRIPT.contains("data-gy-rootfs"), "rem 基底の補正に目印が無い");
         assert!(SCRIPT.contains("data-gy-bgfix"), "塗り直し済みの印が無い");
+        assert!(SCRIPT.contains("function spreadBackdrop(color)"), "地色のルートへの拡張が無い");
         assert!(SCRIPT.contains("function revealFrozen()"), "凍結した opacity:0 の戻しが無い");
         assert!(SCRIPT.contains("data-gy-stackfix"), "積み重なった回転子の解消が無い");
         assert!(SCRIPT.contains("data-gy-xhide"), "開いたままの x-show パネルの解消が無い");

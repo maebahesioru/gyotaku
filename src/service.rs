@@ -1574,7 +1574,13 @@ fn serialize_body(doc: &kuchiki::NodeRef) -> Result<String> {
 }
 
 /// 原本の html/body が持つクラス列を取り出す（魚拓側ラッパーへ引き継ぐため）。
-/// 記号を空白へ潰してから分割するので、属性として安全な文字だけが残る。
+/// トークンはそのまま保持する。以前は英数字・`-`・`_` 以外を空白へ潰していたが、
+/// Tailwind の `dark:bg-wash-dark` のようなバリアント記法まで割れてしまい、
+/// `dark` という実在しないはずのクラスと `bg-wash-dark` 本体に分裂する。
+/// ラッパーが `dark` クラスを持つと `.dark .dark\\:...` の規則が全部発火し、
+/// 背景はライトのまま文字色だけダーク用になる混在テーマで崩れる（react.dev 実測）。
+/// 属性値を壊す文字（引用符・山括弧・バッククォート・制御文字）を含むトークン
+/// だけを落とせば、class 属性としての安全性は保てる。
 fn document_class_attr(doc: &kuchiki::NodeRef) -> String {
     let mut out: Vec<String> = Vec::new();
     for sel in ["html", "body"] {
@@ -1585,17 +1591,13 @@ fn document_class_attr(doc: &kuchiki::NodeRef) -> String {
         let Some(raw) = attrs.get("class") else {
             continue;
         };
-        let cleaned: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect();
-        for token in cleaned.split_whitespace() {
+        for token in raw.split_whitespace() {
+            if token
+                .chars()
+                .any(|c| matches!(c, '"' | '\'' | '<' | '>' | '`') || c.is_control())
+            {
+                continue;
+            }
             if !out.iter().any(|v| v == token) {
                 out.push(token.to_string());
             }
@@ -2146,7 +2148,7 @@ pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_rewrites, prefer};
+    use super::{apply_rewrites, document_class_attr, prefer};
     use kuchiki::traits::TendrilSink;
     use reqwest::Url;
     use std::collections::BTreeMap;
@@ -2165,6 +2167,25 @@ mod tests {
             "描くと決めたホストを覚える"
         );
     }
+
+    // html/body のクラス列はトークンそのまま引き継ぐ。`dark:` のような
+    // バリアント記法を空白で割ると `dark` クラスが捏造され、ダーク用規則が
+    // ライト背景のまま発火して文字が読めなくなる（react.dev 実測）。
+    #[test]
+    fn document_classes_keep_variant_tokens() {
+        let html = "<html class=\"dark\"><body class=\"bg-wash dark:bg-wash-dark w-1/2 text-[14px] hover:text-red-500 bad`tok\">x</body></html>";
+        let doc = kuchiki::parse_html().one(html);
+        let out = document_class_attr(&doc);
+        assert!(out.contains("dark:bg-wash-dark"), "バリアントを保持する: {out}");
+        assert!(out.contains("w-1/2"), "スラッシュを保持する: {out}");
+        assert!(out.contains("text-[14px]"), "任意値を保持する: {out}");
+        assert!(out.contains("hover:text-red-500"), "hover を保持する: {out}");
+        assert!(!out.contains("bad"), "バッククォート入りのトークンは落とす: {out}");
+        // 先頭の html 側 `dark` は実クラスとして 1 回だけ残る
+        assert_eq!(out.split_whitespace().filter(|t| *t == "dark").count(), 1);
+    }
+
+// temporary debug test appended to service.rs tests
 
     // Referer 無しのサブリソース取得を 403 で弾く画像 CDN（i.pximg.net 等）向け。
     // ブラウザの標準挙動として、埋め込み元の頁 URL を Referer に付けて素材を取りに行く。

@@ -288,6 +288,16 @@ pub fn has_gate_hint(dom: &str) -> bool {
     if lower.contains("validatecaptcha") || lower.contains("errors_page") {
         return true;
     }
+    // Amazon のチェックボックス型チェックポイント（TMMS）。フォームは
+    // ページ全体（ヘッダ・フッタ付き）で返ってくるため下のサイズ上限に
+    // 掛かって素通りし、確認画面そのものが魚拓になっていた（検索頁で実測）。
+    // 専用 ID は通常頁には現れないので、サイズに関係なく関門とみる。
+    if lower.contains("tmms-challenge")
+        || lower.contains("checkpointform")
+        || lower.contains("continuecheck")
+    {
+        return true;
+    }
     if dom.len() > 100_000 {
         return false;
     }
@@ -1684,13 +1694,24 @@ fn capture_in_page(
 /// サイトの通常の導線を辿るだけなので、対象はこの語のボタンだけに限る。
 const GATE_CLICK_JS: &str = r##"(() => {
   const norm = (s) => (s || "").replace(/\s+/g, "").trim();
+  // Amazon のチェックボックス型チェックポイント: 先にチェックを入れて
+  // 送信ボタンを有効化してから押す。チェックだけ済んでボタンがまだ
+  // 無効なら "checked" を返し、呼び出し側が少し待って送信だけやり直す。
+  const cpForm = document.querySelector("#checkpointForm");
+  if (cpForm) {
+    const cb = cpForm.querySelector("#continueCheck") || document.querySelector("#continueCheck");
+    if (cb && !cb.checked) { try { cb.click(); } catch (e) {} }
+    const btn = document.querySelector("#continueButton button, #checkpointForm button[type='submit'], #checkpointForm button");
+    if (btn && !btn.disabled) { try { btn.click(); return "clicked"; } catch (e) { return false; } }
+    return cb ? "checked" : false;
+  }
   // 本物の関門は validateCaptcha フォームの中の送信ボタンだけ。
   // 通常頁のナビ（アカウントのフライアウト）にも同じ文言のリンクがあり、
   // 語だけで探すと本編の頁で誤って押してしまう（実測: 商品頁で発生）。
   const form = document.querySelector("form[action*='validateCaptcha'], form[action*='errors_page']");
   if (form) {
     const b = form.querySelector("button[type=submit], input[type=submit], button");
-    if (b) { try { b.click(); return true; } catch (e) { return false; } }
+    if (b) { try { b.click(); return "clicked"; } catch (e) { return false; } }
     return false;
   }
   // フォームを持たない型は、頁そのものが関門（題名が関門）のときだけ対象にする。
@@ -1699,7 +1720,7 @@ const GATE_CLICK_JS: &str = r##"(() => {
     for (const el of els) {
       const t = norm(el.innerText || el.textContent);
       if (t && t.length <= 32 && t.indexOf("ショッピングを続ける") >= 0) {
-        try { el.click(); return true; } catch (e) { return false; }
+        try { el.click(); return "clicked"; } catch (e) { return false; }
       }
     }
   }
@@ -1709,6 +1730,13 @@ const GATE_CLICK_JS: &str = r##"(() => {
 /// インタースティシャルの「続ける」ボタンがあれば押して、本編の読み込みを少し待つ。
 /// 押したら真。遷移で評価の文脈が壊れた場合は、押せて遷移が始まった可能性が高い
 /// ので真を返し、呼び出し側の再待機に任せる。
+/// チェックポイントの送信ボタンだけを押す（チェック済み前提の二段目）。
+const GATE_SUBMIT_JS: &str = r##"(() => {
+  const btn = document.querySelector("#continueButton button, #checkpointForm button[type='submit'], #checkpointForm button");
+  if (btn && !btn.disabled) { try { btn.click(); return true; } catch (e) { return false; } }
+  return false;
+})()"##;
+
 fn pass_gate(conn: &mut Spawned, session: &str) -> bool {
     match conn.call(
         "Runtime.evaluate",
@@ -1716,11 +1744,30 @@ fn pass_gate(conn: &mut Spawned, session: &str) -> bool {
         Some(session),
     ) {
         Ok(out) => {
-            let clicked = out
+            let value = out
                 .get("result")
                 .and_then(|r| r.get("value"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .cloned()
+                .unwrap_or(Value::Null);
+            // 旧形式の true と新形式の "clicked" の両方を「押せた」とみる。
+            let mut clicked = value.as_bool().unwrap_or(false)
+                || value.as_str().is_some_and(|s| s == "clicked");
+            if !clicked && value.as_str().is_some_and(|s| s == "checked") {
+                // チェックは入ったが送信ボタンがまだ無効。有効化の伝播を
+                // 待って、送信だけもう一度試す。
+                std::thread::sleep(Duration::from_millis(800));
+                if let Ok(out2) = conn.call(
+                    "Runtime.evaluate",
+                    json!({ "expression": GATE_SUBMIT_JS, "returnByValue": true }),
+                    Some(session),
+                ) {
+                    clicked = out2
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                }
+            }
             if clicked {
                 eprintln!("[webfossil] インタースティシャルの「ショッピングを続ける」を押しました");
                 std::thread::sleep(Duration::from_millis(1500));
@@ -3785,6 +3832,14 @@ mod tests {
             "あ".repeat(60_000)
         );
         assert!(!looks_interstitial(&big));
+        // Amazon のチェックボックス型チェックポイントは、頁全体が大きくても
+        // 関門とみる（サイズ上限で素通りして確認画面が魚拓になった実測）。
+        let checkpoint = format!(
+            "<html><body><div id=\"tmms-challenge\"><form id=\"checkpointForm\" method=\"POST\">\
+             <input type=\"checkbox\" id=\"continueCheck\"><span>私は人間です</span></form></div>{}</body></html>",
+            "あ".repeat(60_000)
+        );
+        assert!(looks_interstitial(&checkpoint));
         // 関門は操作つき取得の対象にもなる。
         assert!(needs_interaction(
             "<html><body><form><button>ショッピングを続ける</button></form></body></html>"

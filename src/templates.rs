@@ -38,7 +38,7 @@ a:hover{border-bottom-color:var(--acc)}
 .g-side{min-width:0}
 .g-side .g-sec{margin-top:0;border-top:none;padding-top:0}
 .g-side .g-sec+.g-sec{margin-top:34px;border-top:1px solid var(--line);padding-top:26px}
-html body .g-page{max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 12px !important;border:0 !important;height:100% !important}
+html body .g-page{max-width:none !important;width:auto !important;min-width:0 !important;margin:0 !important;padding:0 12px !important;border:0 !important;min-height:100% !important}
 .g-hostlink{border:none;color:var(--dim)}
 .g-hostlink:hover{color:var(--acc)}
 .g-brand{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}
