@@ -2134,9 +2134,18 @@ fn scope_selector(sel: &str, scope: &str, classes: &[String]) -> String {
         if rest.is_empty() {
             break;
         }
+        // 関数形のルート指定（`:where(:root,:host)`・`:host(.dark)` 等）は、素の
+        // `:root` と等価な形へ直してから通常のルート処理に乗せる。子孫形
+        // （`.g-page :where(:root,:host)`）のままだとラッパーの内側に html 要素が
+        // 要る形になって永遠にマッチせず、テーマ変数が全滅する（ニコニコ動画の
+        // Panda CSS で実測: プレイヤーの aspect-ratio が消えて高さ 0 に潰れた）。
+        if let Some(rewritten) = rewrite_functional_root(&rest) {
+            rest = rewritten;
+            continue;
+        }
         let lower = rest.to_ascii_lowercase();
         let mut cut: Option<usize> = None;
-        for root in ["html", "body", ":root"] {
+        for root in ["html", "body", ":root", ":host"] {
             if let Some(tail) = lower.strip_prefix(root) {
                 let boundary = tail.is_empty()
                     || tail.starts_with(|c: char| c.is_ascii_whitespace())
@@ -2278,4 +2287,154 @@ fn split_compound(s: &str) -> (String, String) {
         i += 1;
     }
     (s[..i].to_string(), s[i..].to_string())
+}
+
+/// 関数形のルート指定を、素の `:root` と等価な形へ書き換える。
+///
+/// - `:where(:root,:host)` / `:is(:root)` / `:matches(...)`: 引数が全部ルート
+///   （html / body / :root / :host）だけなら、それ全体がルート要素そのもの。
+/// - `:host(.dark)`: ホストへの修飾は `:root` の直後に移す（`:root.dark`）。
+///
+/// 対象でない形（引数に通常のセレクタが混ざる等）は None を返し、呼び出し側は
+/// 従来どおり子孫形にする。
+fn rewrite_functional_root(rest: &str) -> Option<String> {
+    let lower = rest.to_ascii_lowercase();
+    for name in [":where(", ":is(", ":matches("] {
+        if lower.starts_with(name) {
+            let open = name.len() - 1;
+            let close = matching_paren(rest, open)?;
+            let inner = &rest[open + 1..close];
+            let all_roots = split_top_commas(inner).iter().all(|arg| {
+                matches!(
+                    arg.trim().to_ascii_lowercase().as_str(),
+                    "html" | "body" | ":root" | ":host"
+                )
+            });
+            if !all_roots {
+                return None;
+            }
+            return Some(format!(":root{}", &rest[close + 1..]));
+        }
+    }
+    if lower.starts_with(":host(") {
+        let close = matching_paren(rest, 5)?;
+        let inner = rest[6..close].trim();
+        return Some(format!(":root{}{}", inner, &rest[close + 1..]));
+    }
+    None
+}
+
+/// `s[open]` の `(` に対応する `)` の位置を返す（エスケープ・引用符を考慮）。
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = open;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i = skip_escape(bytes, i);
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            i = skip_escape(bytes, i);
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 括弧の深さ 0 にあるカンマで割る（`:where(a, b)` の引数分割用）。
+fn split_top_commas(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i = skip_escape(bytes, i);
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            i = skip_escape(bytes, i);
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => {
+                parts.push(s[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(s[start..].to_string());
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scope_css;
+
+    #[test]
+    fn functional_roots_collapse_to_scope() {
+        // Panda CSS のテーマ変数は `:where(:root,:host)` に定義される。
+        // 子孫形にすると変数が全滅するので、ラッパー自身へ畳む。
+        assert_eq!(
+            scope_css(":where(:root,:host){--a: 1}", ".g-page"),
+            ".g-page{--a: 1;}"
+        );
+        assert_eq!(scope_css(":host{--a: 1}", ".g-page"), ".g-page{--a: 1;}");
+        assert_eq!(
+            scope_css(":host(.dark){--a: 1}", ".g-page"),
+            ".g-page.dark{--a: 1;}"
+        );
+        assert_eq!(scope_css(":root{--a: 1}", ".g-page"), ".g-page{--a: 1;}");
+        // Tailwind v4 型のカンマ並び（:root と :host が別セレクタ）
+        assert_eq!(
+            scope_css(":root, :host{--a: 1}", ".g-page"),
+            ".g-page{--a: 1;}"
+        );
+    }
+
+    #[test]
+    fn non_root_selectors_stay_descendant() {
+        assert_eq!(
+            scope_css(":where(.a,.b){color: red}", ".g-page"),
+            ".g-page :where(.a,.b){color: red}"
+        );
+        assert_eq!(scope_css(".a{color: red}", ".g-page"), ".g-page .a{color: red}");
+    }
 }

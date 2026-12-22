@@ -1214,6 +1214,8 @@ async fn fetch_all(
     // 素の取得が弾かれた CSS・画像はブラウザの文脈で取り直す。
     // 実測: Stack Overflow は描画まで済むのに本体 CSS と画像が素の取得で全滅し、
     // 無 CSS の素の HTML が保存された。CSS を先に、画像を後に。上限付き。
+    // 画像の上限は 64: SO の質問頁では失敗画像が 51 本あり、16 では 35 枚が
+    // 欠けた（第2ラウンド実測）。総量上限と 1 点上限が別に効くので広げてよい。
     let mut style_retries = 0usize;
     let mut image_retries = 0usize;
     for pass in 0..2 {
@@ -1232,7 +1234,7 @@ async fn fetch_all(
                 if is_style || req.kind != ResourceKind::Image {
                     continue;
                 }
-                if image_retries >= 16 {
+                if image_retries >= 64 {
                     continue;
                 }
                 image_retries += 1;

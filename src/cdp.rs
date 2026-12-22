@@ -1205,24 +1205,51 @@ fn dump_dom_ready(
     eprintln!("[webfossil] 描画が止まるまで {waited}ms 待ちました（{state}）");
     // インタースティシャル（Amazon の「ショッピングを続ける」）は押さないと本編に
     // 進まない。操作段（interact）を通らない描画でも、通常導線だけは通しておく。
+    let mut pre_state = state;
     if !fast && pass_gate_and_return(conn, session, url) {
         let (w2, s2) = wait_for_content(conn, session, cap, floor, false)?;
         eprintln!("[webfossil] インタースティシャル通過後 {w2}ms 待ちました（{s2}）");
+        pre_state = s2;
     }
     // 押して増える頁は、ここで一度だけ操作まで済ませる。あとで操作のためだけに
     // Chrome をもう一度起動すると、起動・遷移・待ちをもう一周払うことになる。
     // 速さ優先では、押す・スクロールする段そのものを省く（実測: X で 3.8 秒）。
     // 畳まれた中身や画面外の遅延画像は落ちるが、見出しの見た目は同じに取れる。
     let do_interact = interact && !fast;
+    let mut recovered = false;
     if do_interact {
         interact_and_settle(conn, session, fast)?;
         // 止まったプレイヤーは操作バーが自動非表示のまま固まる（合成イベントでは
         // 解けない）。操作だけ別の Chrome で回す経路と同じ見た目で残すため、
         // trusted な入力でバーを出してから引き取る。
         show_player_controls(conn, session)?;
+        // 操作が頁を壊すことがある（メルカリ実測: hydration 中の操作が検索の
+        // 再実行と競合し、結果が空の状態で固まった）。操作前後の指紋を比べ、
+        // 中身が崩れていたら操作なしで開き直して取り直す。
+        if let Some(post) = eval_string(conn, session, CONTENT_SIG_JS) {
+            if content_collapsed(&pre_state, &post) {
+                eprintln!(
+                    "[webfossil] 操作で頁が崩れました（{pre_state} → {post}）。操作なしで取り直します"
+                );
+                if navigate(conn, session, url).is_ok() {
+                    let (w3, s3) = wait_for_content(conn, session, cap, floor, false)?;
+                    eprintln!("[webfossil] 取り直しの描画待ち {w3}ms（{s3}）");
+                    if pass_gate_and_return(conn, session, url) {
+                        let _ = wait_for_content(conn, session, cap, floor, false);
+                    }
+                    recovered = true;
+                }
+            }
+        }
     }
     let t_interact = t0.elapsed().as_millis();
-    let label = if do_interact { "操作込みレンダリング" } else { "レンダリング" };
+    let label = if recovered {
+        "操作で崩れたため操作なしで取り直し"
+    } else if do_interact {
+        "操作込みレンダリング"
+    } else {
+        "レンダリング"
+    };
     let dom = take_dom(conn, session, label, fast)?;
     eprintln!(
         "[webfossil] 描画の内訳 起動 {t_start}ms / 遷移 {}ms / 待ち {}ms / 操作 {}ms / 引き取り {}ms",
@@ -1264,6 +1291,39 @@ fn nearly_same(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
         a.abs_diff(b) <= slack
     }
     near(a.0, b.0, 5, 5) && near(a.1, b.1, 2, 40) && near(a.2, b.2, 1, 40)
+}
+
+/// CONTENT_SIG_JS の指紋「要素|本文|高さ|画像|資源」から要素数と本文量を取る。
+fn parse_sig(sig: &str) -> Option<(u64, u64)> {
+    let mut parts = sig.split('|');
+    let els = parts.next()?.trim().parse().ok()?;
+    let txt = parts.next()?.trim().parse().ok()?;
+    Some((els, txt))
+}
+
+/// 操作で頁の中身が崩れたか。本文が半分未満かつ要素が 7 割未満に落ちたら
+/// 崩壊とみなす。元が薄い頁（本文 400 字未満）は対象外（誤検知で取り直す方が損）。
+fn content_collapsed(before: &str, after: &str) -> bool {
+    let (Some((be, bt)), Some((ae, at))) = (parse_sig(before), parse_sig(after)) else {
+        return false;
+    };
+    bt >= 400 && at * 2 < bt && ae * 10 < be * 7
+}
+
+/// 頁の中で文字列を返す JS を評価する。失敗したら None。
+fn eval_string(conn: &mut Spawned, session: &str, js: &str) -> Option<String> {
+    conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": js, "returnByValue": true }),
+        Some(session),
+    )
+    .ok()
+    .and_then(|v| {
+        v.get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
 }
 
 /// ボット確認画面（Cloudflare のチャレンジ等）が出ているかを頁の中で見る。
@@ -3684,6 +3744,19 @@ mod tests {
 
     /// 素の HTML の取得と Chrome の起動を重ねる「早期 navigate」は、前回
     /// 描いたホストでだけ行う。描かない頁で先に読み始めると二度読みになる。
+    #[test]
+    fn content_collapse_detects_emptied_spa() {
+        // メルカリ実測の指紋: 操作前 2209 要素 / 1824 字 → 操作後 875 / 895 字。
+        assert!(content_collapsed("2209|1824|7823|40|120", "875|895|2112|3|130"));
+        // 通常の増減（遅延読み込みで増える・広告の入れ替えで揺れる）は崩壊ではない。
+        assert!(!content_collapsed("2209|1824|7823|40|120", "2300|1900|7900|44|125"));
+        assert!(!content_collapsed("2209|1824|7823|40|120", "1500|1500|6000|30|121"));
+        // 元が薄い頁は対象外。
+        assert!(!content_collapsed("300|200|900|2|10", "100|50|300|0|10"));
+        // 指紋が壊れていたら崩壊とは言わない。
+        assert!(!content_collapsed("", "875|895|2112|3|130"));
+    }
+
     #[test]
     fn early_navigation_is_remembered_per_host() {
         note_render_host("https://early-nav.example/first");
