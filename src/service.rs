@@ -714,7 +714,11 @@ async fn render_document(
     // 実測: ヤフオク（可視 2,071 字・要素 894）・ニコニコ（475 字）・じゃらん
     // （1,335 字）はどれもマーカーが無く、描画段に入らないまま殻を保存していた。
     let thin = render::mode_label() == "auto" && render::looks_thin(source);
+    // 素の HTML がインタースティシャルや確認画面そのものなら、中身はその先にある。
+    // HTTP 200 で返るため拒否としては扱われず、ここで拾わないと確認画面の魚拓になる。
+    let interstitial = cdp::looks_interstitial(source);
     let want_render = forced
+        || interstitial
         || render::mode_label() == "always"
         || (render::mode_label() == "auto"
             && (render::looks_script_driven(source) || thin || render::has_js_slider(source)));
@@ -1697,6 +1701,32 @@ fn render_prefix(meta: &ArchiveMeta, base: &str, root_style: &str) -> String {
     o.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     o.push_str("<meta name=\"robots\" content=\"noindex,nofollow,noarchive,noimageindex\">");
     o.push_str(&format!("<title>{title} — WebFossil</title>"));
+    // エージェント・クローラ向けの機械可読メタ。画面には出ない。
+    // description は原本の meta description（無ければ付けない）。
+    if !meta.description.trim().is_empty() {
+        o.push_str(&format!(
+            "<meta name=\"description\" content=\"{}\">",
+            util::escape(&meta.description)
+        ));
+    }
+    // JSON-LD: 元URL・保存日時・原本タイトルを構造化して埋める。
+    // `</script>` で抜け出されないよう `<` をエスケープする。
+    let json_esc = |v: &str| {
+        v.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('<', "\\u003c")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    o.push_str(&format!(
+        "<script type=\"application/ld+json\">{{\"@context\":\"https://schema.org\",\"@type\":\"WebPage\",\"name\":\"{}\",\"url\":\"{}/a/{}\",\"isBasedOn\":\"{}\",\"dateCreated\":\"{}\",\"inLanguage\":\"{}\"}}</script>",
+        json_esc(&meta.title),
+        json_esc(base.trim_end_matches('/')),
+        json_esc(&meta.id),
+        json_esc(&meta.final_url),
+        created_utc,
+        json_esc(&meta.lang),
+    ));
     o.push_str("<link rel=\"stylesheet\" href=\"/style.css\">");
     o.push_str("</head><body class=\"g-body\">");
     o.push_str("<header class=\"g-bar\"><div class=\"g-bar-in\">");

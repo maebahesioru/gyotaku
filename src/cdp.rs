@@ -39,6 +39,131 @@ const PENDING_PROBE_JS: &str = r##"(() => {
 })()"##;
 
 
+/// Chrome のプロファイル置き場と、永続するかどうか。
+///
+/// 以前は取得のたびに使い捨ての作業ディレクトリを作っていたため、cookie が
+/// 一切残らず、どの頁も「初回訪問の知らないブラウザ」として開かれていた。
+/// Cloudflare の確認を一度通っても cf_clearance が残らないので、次も確認画面に
+/// 当たる。WebFossil 専用の永続プロファイルに変え、通った状態を持ち回る。
+///
+/// 環境変数 WEBFOSSIL_CHROME_PROFILE で置き場を上書きできる。"temp" を渡すと
+/// 従来の使い捨てに戻る（切り分け用）。
+fn profile_dir() -> (std::path::PathBuf, bool) {
+    match std::env::var("WEBFOSSIL_CHROME_PROFILE") {
+        Ok(v) => {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("temp") || v.eq_ignore_ascii_case("off") {
+                (
+                    std::env::temp_dir()
+                        .join(format!("webfossil-cdp-{}", crate::util::new_id())),
+                    false,
+                )
+            } else if v.is_empty() {
+                (std::path::PathBuf::from("data/chrome-profile"), true)
+            } else {
+                (std::path::PathBuf::from(v), true)
+            }
+        }
+        Err(_) => (std::path::PathBuf::from("data/chrome-profile"), true),
+    }
+}
+
+/// 永続プロファイルを使う Chrome は同時に 1 本だけにする門番。
+///
+/// 同じ user-data-dir を 2 本の Chrome が同時に開くと、後発はプロファイルの
+/// ロックで起動に失敗する。温め中の Chrome も含めて、プロファイルを使う間は
+/// このロックを持ち続ける（Spawned が保持する）。
+static PROFILE_GATE: OnceLock<ProfileGate> = OnceLock::new();
+
+fn profile_gate() -> &'static ProfileGate {
+    PROFILE_GATE.get_or_init(|| ProfileGate {
+        busy: Mutex::new(false),
+    })
+}
+
+/// 門番の実体。std の MutexGuard はスレッドを跨げない（!Send）ので、
+/// 握る側は「使用中」の旗だけを持ち回り、解放は印を落とすことで行う。
+struct ProfileGate {
+    busy: Mutex<bool>,
+}
+
+/// 門番を握っている印。落とすと解放される。
+struct GateHold;
+
+impl ProfileGate {
+    fn try_acquire(&self) -> Option<GateHold> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            None
+        } else {
+            *busy = true;
+            Some(GateHold)
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn release(&self) {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+    }
+}
+
+impl Drop for GateHold {
+    fn drop(&mut self) {
+        profile_gate().release();
+    }
+}
+
+/// 永続プロファイルが使用中か（温め枠に戻るのを待つべきかの判断に使う）。
+fn profile_busy() -> bool {
+    profile_gate().is_busy()
+}
+
+/// headed で開くか。環境変数 WEBFOSSIL_CHROME_HEADED=1 のときだけ。
+///
+/// --headless=new は通常の利用と見え方が違い、ボット確認を出されやすい。
+/// Xvfb のような仮想画面の上で headed で開くと、通常のブラウザと同じ描画になる。
+fn chrome_headed() -> bool {
+    std::env::var("WEBFOSSIL_CHROME_HEADED")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "on"
+        })
+        .unwrap_or(false)
+}
+
+/// 実際に起動する Chrome の版数に合わせた UA。
+///
+/// 固定の古い版数（Chrome/141）を名乗り続けると、実物（157）との食い違い自体が
+/// 検出の手掛かりになる。起動前に `chrome --version` で実物を読み、取れなければ
+/// 従来の固定 UA に落とす。
+fn chrome_ua(chrome: &std::path::Path) -> String {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            if let Ok(out) = Command::new(chrome).arg("--version").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for tok in text.split_whitespace() {
+                    let digit = tok
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false);
+                    if digit && tok.contains('.') {
+                        return format!(
+                            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{tok} Safari/537.36"
+                        );
+                    }
+                }
+            }
+            crate::render::UA.to_string()
+        })
+        .clone()
+}
+
 /// 押すと本文が増える操作子の語。INTERACT_JS の EXPAND_WORDS と同じ並びを保つこと。
 pub const EXPAND_WORDS: [&str; 10] = [
     "もっと見る",
@@ -135,6 +260,74 @@ pub fn has_pending_hint(dom: &str) -> bool {
     PENDING_WORDS.iter().any(|w| dom.contains(w))
 }
 
+/// 素の HTML がインタースティシャルやボット確認画面そのものか。
+///
+/// Amazon の「ショッピングを続ける」や Cloudflare の確認画面は HTTP 200 で
+/// 返ってくるため、状態コードでは見分けられない。素のまま保存すると中身の
+/// 無い魚拓になるので、描画＋通常導線の通過へ回す印として使う。
+pub fn looks_interstitial(dom: &str) -> bool {
+    let lower = dom.to_ascii_lowercase();
+    if lower.contains("just a moment")
+        || lower.contains("challenges.cloudflare.com")
+        || lower.contains("__cf_chl")
+        || lower.contains("ブラウザを確認しています")
+        || lower.contains("接続の安全性を確認しています")
+    {
+        return true;
+    }
+    has_gate_hint(dom)
+}
+
+/// 「ショッピングを続ける」の関門が HTML にあるか。
+///
+/// 通常頁のナビにも同じ文言のリンクがあるため、語だけでは数えない。
+/// validateCaptcha フォームがあるか、押せる要素の中に語があり頁全体が
+/// 小さい（関門頁は数 KB、本編は数百 KB）ときだけ印とみる。
+pub fn has_gate_hint(dom: &str) -> bool {
+    let lower = dom.to_ascii_lowercase();
+    if lower.contains("validatecaptcha") || lower.contains("errors_page") {
+        return true;
+    }
+    if dom.len() > 100_000 {
+        return false;
+    }
+    let hay = dom.as_bytes();
+    for (open, close) in [
+        (&b"<button"[..], &b"</button>"[..]),
+        (&b"<form"[..], &b"</form>"[..]),
+    ] {
+        let mut from = 0usize;
+        while from < hay.len() {
+            let Some(p) = find_bytes(&hay[from..], open) else {
+                break;
+            };
+            let start = from + p;
+            let end = match find_bytes(&hay[start..], close) {
+                Some(e) => start + e + close.len(),
+                None => (start + 4000).min(hay.len()),
+            };
+            if lossy(hay, start, end).contains("ショッピングを続ける") {
+                return true;
+            }
+            from = start + open.len();
+        }
+    }
+    // input の value 属性にボタン文言が入る型（<input type="submit" value="…" >）。
+    let mut from = 0usize;
+    while from < hay.len() {
+        let Some(p) = find_bytes(&hay[from..], b"<input") else {
+            break;
+        };
+        let start = from + p;
+        let end = (start + 600).min(hay.len());
+        if lossy(hay, start, end).contains("ショッピングを続ける") {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 /// 全画面を半透明で覆う告知モーダルが HTML に居るか。
 ///
 /// 初訪問者向けのお知らせ（「新機能が実装されました。」など）は、素直に取得すると
@@ -207,6 +400,10 @@ pub fn has_collapsed_menu(dom: &str) -> bool {
 /// 追いキャプチャが要るか。サイト名ではなく遅延読み込みの痕跡だけを見る。
 pub fn needs_interaction(dom: &str) -> bool {
     let lower = dom.to_ascii_lowercase();
+    // インタースティシャルや確認画面そのものは、通らないと中身が入らない。
+    if looks_interstitial(dom) {
+        return true;
+    }
     // 再生が終わった直後のプレイヤーは「N 秒後に次の動画」の案内を出したまま固まる。
     // --dump-dom では JS を差し込めないので、動画を含む頁は操作つきの取得へ回して、
     // 代表フレームへ戻すところまでを取得のうちに済ませる（配信時に隠さない）。
@@ -268,6 +465,9 @@ pub fn interaction_reasons(dom: &str) -> String {
     }
     if has_pending_hint(dom) {
         why.push("取得中");
+    }
+    if looks_interstitial(dom) {
+        why.push("関門");
     }
     if has_collapsed_menu(dom) {
         why.push("カテゴリ");
@@ -347,7 +547,7 @@ async fn capture_in_chrome(
     let url_owned = url.to_string();
     let joined = tokio::task::spawn_blocking(move || {
         let (eng, session) = open_engine(&chrome, &url_owned)?;
-        capture_blocking(eng, &session, settle_ms, full, settled, fast)
+        capture_blocking(eng, &session, &url_owned, settle_ms, full, settled, fast)
     })
     .await;
     match joined {
@@ -434,10 +634,12 @@ struct Warm {
 }
 
 impl Warm {
-    /// Chrome を畳んで、作業ディレクトリも消す。
+    /// Chrome を畳む。永続プロファイルは cookie を持ち回るため消さない。
     fn close(mut self) {
         let _ = self.conn.call("Browser.close", json!({}), None);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.conn.persistent {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -635,13 +837,16 @@ impl Engine {
         });
     }
 
-    /// 頁も Chrome も捨てる。
+    /// 頁も Chrome も捨てる。永続プロファイルは消さない（cookie を持ち回る）。
     fn discard(mut self) {
         self.drop_page();
         let Engine { mut conn, dir, .. } = self;
         eprintln!("[webfossil] Chrome は畳みました");
+        let persistent = conn.persistent;
         let _ = conn.call("Browser.close", json!({}), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        if !persistent {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn drop_page(&mut self) {
@@ -657,17 +862,49 @@ impl Engine {
 
 /// 新しい Chrome を1本立てる。
 fn start_engine(chrome: &std::path::Path) -> Result<Engine> {
-    let dir = std::env::temp_dir().join(format!("webfossil-cdp-{}", crate::util::new_id()));
+    let (dir, persistent) = profile_dir();
     std::fs::create_dir_all(&dir).context("作業ディレクトリを作れませんでした")?;
-    match Spawned::start(chrome, &dir) {
-        Ok(conn) => Ok(Engine {
-            conn,
-            dir,
-            page: None,
-        }),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            Err(e)
+    if !persistent {
+        return match Spawned::start(chrome, &dir, false) {
+            Ok(conn) => Ok(Engine {
+                conn,
+                dir,
+                page: None,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        };
+    }
+    // 永続プロファイルは同時に 1 本だけ。門番が埋まっている間は、使っている
+    // Chrome が温め枠に戻るのを待つ（戻ればそれを使い回す）。上限は、掃除役が
+    // 放置された温めを畳むまでの時間（90 秒）より少し長く取る。
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        if let Some(w) = warm_take() {
+            eprintln!("[webfossil] 温めていた Chrome をそのまま使い回しました");
+            return Ok(Engine {
+                conn: w.conn,
+                dir: w.dir,
+                page: w.page,
+            });
+        }
+        match Spawned::start(chrome, &dir, true) {
+            Ok(conn) => {
+                return Ok(Engine {
+                    conn,
+                    dir,
+                    page: None,
+                })
+            }
+            Err(e) => {
+                if profile_busy() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                return Err(e);
+            }
         }
     }
 }
@@ -779,12 +1016,12 @@ pub fn prefetch(url: &str) -> Option<Prefetch> {
         });
     }
     let chrome = chrome_path()?;
-    let dir = std::env::temp_dir().join(format!("webfossil-cdp-pre-{}", crate::util::new_id()));
+    let (dir, persistent) = profile_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let (tx, rx) = channel();
     let target = url.to_string();
     std::thread::spawn(move || {
-        let started = Spawned::start(&chrome, &dir).map(|conn| Warm {
+        let started = Spawned::start(&chrome, &dir, persistent).map(|conn| Warm {
             conn,
             dir: dir.clone(),
             since: Instant::now(),
@@ -918,7 +1155,7 @@ pub async fn dump_dom_with(
             None => open_engine(&chrome, &target)?,
         };
         let t_start = t0.elapsed().as_millis();
-        let result = dump_dom_ready(&mut eng.conn, &session, budget_ms, interact, fast, t0, t_start);
+        let result = dump_dom_ready(&mut eng.conn, &session, &target, budget_ms, interact, fast, t0, t_start);
         eng.finish();
         result
     })
@@ -933,6 +1170,7 @@ pub async fn dump_dom_with(
 fn dump_dom_ready(
     conn: &mut Spawned,
     session: &str,
+    url: &str,
     budget_ms: u64,
     interact: bool,
     fast: bool,
@@ -955,6 +1193,12 @@ fn dump_dom_ready(
     let t_wait = t0.elapsed().as_millis();
     // 何を見て「描き終わり」と判断したかは、あとで待ち条件を直す時の手掛かりになる。
     eprintln!("[webfossil] 描画が止まるまで {waited}ms 待ちました（{state}）");
+    // インタースティシャル（Amazon の「ショッピングを続ける」）は押さないと本編に
+    // 進まない。操作段（interact）を通らない描画でも、通常導線だけは通しておく。
+    if !fast && pass_gate_and_return(conn, session, url) {
+        let (w2, s2) = wait_for_content(conn, session, cap, floor, false)?;
+        eprintln!("[webfossil] インタースティシャル通過後 {w2}ms 待ちました（{s2}）");
+    }
     // 押して増える頁は、ここで一度だけ操作まで済ませる。あとで操作のためだけに
     // Chrome をもう一度起動すると、起動・遷移・待ちをもう一周払うことになる。
     // 速さ優先では、押す・スクロールする段そのものを省く（実測: X で 3.8 秒）。
@@ -1012,6 +1256,44 @@ fn nearly_same(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
     near(a.0, b.0, 5, 5) && near(a.1, b.1, 2, 40) && near(a.2, b.2, 1, 40)
 }
 
+/// ボット確認画面（Cloudflare のチャレンジ等）が出ているかを頁の中で見る。
+/// マーカーは実測で確認画面に出たものだけ（実験スクリプトと同じ並び）。
+const CHALLENGE_PROBE_JS: &str = r##"(() => {
+  const txt = document.body ? document.body.innerText : "";
+  const low = ((document.title || "") + " " + txt.slice(0, 400)).toLowerCase();
+  return !!document.querySelector("iframe[src*='challenges.cloudflare.com'], #challenge-form, form[action*='__cf_chl'], #cf-please-wait")
+    || low.indexOf("just a moment") >= 0
+    || low.indexOf("ブラウザを確認しています") >= 0
+    || low.indexOf("接続の安全性を確認しています") >= 0
+    || low.indexOf("checking your browser") >= 0;
+})()"##;
+
+/// 確認画面が出ている間だけ、待ちの上限に足す深い予算（ミリ秒）。
+/// 確認の JS が解けて本編へ遷移するまでには通常数秒だが、回線や混み具合で
+/// 伸びることがある。通常頁の待ち上限（30 秒）とは別に払う。
+const CHALLENGE_EXTRA_WAIT_MS: u64 = 45000;
+
+/// 確認画面とみなす頁の薄さ。確認画面は殻だけなので要素も本文も少ない。
+/// 確認部品を埋め込んだだけの通常頁（要素も本文も厚い）を巻き込まないための上限。
+const CHALLENGE_MAX_ELEMENTS: u64 = 500;
+const CHALLENGE_MAX_CHARS: u64 = 2000;
+
+/// 頁の中で真偽だけを返す JS を評価する。遷移中で文脈が壊れたら偽とみる。
+fn eval_flag(conn: &mut Spawned, session: &str, js: &str) -> bool {
+    conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": js, "returnByValue": true }),
+        Some(session),
+    )
+    .ok()
+    .and_then(|v| {
+        v.get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_bool)
+    })
+    .unwrap_or(false)
+}
+
 /// 本文が入るまで待ち、量が止まったら抜ける。待った時間を返す。
 ///
 /// 旧・固定待機の実装との違いは「まだ空に近いうちは、静止していても抜けない」こと。
@@ -1029,7 +1311,8 @@ fn wait_for_content(
     let mut blank = 0u32;
     let mut last = String::new();
     let mut last_core = (0u64, 0u64, 0u64);
-    while waited < cap_ms {
+    let mut challenge_seen = false;
+    while waited < cap_ms || (challenge_seen && waited < cap_ms + CHALLENGE_EXTRA_WAIT_MS) {
         let sig = conn
             .call(
                 "Runtime.evaluate",
@@ -1070,6 +1353,22 @@ fn wait_for_content(
         // 続けるので、厳密一致ではいつまでも静かにならない（実測: X は 1.0 秒で
         // 本文が揃ったあと 6.5 秒まで揺れ続け、待ちの上限まで空回りしていた）。
         let now = (els, txt, h);
+        // ボット確認画面が出ている間は、静かに見えても描き終わりとみなさない。
+        // 通常のブラウザでは確認の JS が自動で解けて本編へ遷移するので、
+        // 深い予算（CHALLENGE_EXTRA_WAIT_MS）まで待ち続ける。
+        if els < CHALLENGE_MAX_ELEMENTS
+            && txt < CHALLENGE_MAX_CHARS
+            && eval_flag(conn, session, CHALLENGE_PROBE_JS)
+        {
+            if !challenge_seen {
+                eprintln!("[webfossil] ボット確認画面が出ています。通過するまで待ちます");
+            }
+            challenge_seen = true;
+            still = 0;
+            std::thread::sleep(Duration::from_millis(500));
+            waited += 500;
+            continue;
+        }
         if nearly_same(now, last_core) {
             still += 1;
         } else {
@@ -1127,7 +1426,11 @@ fn wait_for_content(
         waited += tick;
     }
     // 最後に見えた量をそのまま返す（まだ動いている途中で上限に当たった場合も含む）。
-    Ok((waited, last))
+    if challenge_seen {
+        Ok((waited, format!("{last}・確認画面を待機")))
+    } else {
+        Ok((waited, last))
+    }
 }
 
 /// 「本文が入った」と見なす文字数の下限。
@@ -1312,12 +1615,13 @@ fn mark_fast_page(conn: &mut Spawned, session: &str) -> Result<()> {
 fn capture_blocking(
     mut eng: Engine,
     session: &str,
+    url: &str,
     settle_ms: u64,
     full: bool,
     settled: bool,
     fast: bool,
 ) -> Result<String> {
-    let result = capture_in_page(&mut eng, session, settle_ms, full, settled, fast);
+    let result = capture_in_page(&mut eng, session, url, settle_ms, full, settled, fast);
     // 頁を閉じ、Chrome 自体は次の取得のために温存する（起動に 0.4〜0.6 秒かかる）。
     eng.finish();
     result
@@ -1326,6 +1630,7 @@ fn capture_blocking(
 fn capture_in_page(
     eng: &mut Engine,
     session: &str,
+    url: &str,
     settle_ms: u64,
     full: bool,
     settled: bool,
@@ -1349,6 +1654,11 @@ fn capture_in_page(
     let cap = settle_ms.max(floor);
     let (waited0, state0) = wait_for_content(conn, session, cap, floor, false)?;
     eprintln!("[webfossil] 操作前の描画待ち {waited0}ms（{state0}）");
+    // インタースティシャルが残っていると、この後の操作が空振りする。通常導線だけ先に通す。
+    if !fast && pass_gate_and_return(conn, session, url) {
+        let (w1, s1) = wait_for_content(conn, session, cap, floor, false)?;
+        eprintln!("[webfossil] インタースティシャル通過後 {w1}ms 待ちました（{s1}）");
+    }
     if !full {
         // 動画の操作バーを出すだけの軽い経路。スクロール・クリック・取得中の
         // 待ちはしない（装飾の動画しか無い頁で 49 秒空振りした実測がある）。
@@ -1366,6 +1676,121 @@ fn capture_in_page(
     take_dom(conn, session, "操作込みキャプチャ", fast)
 }
 
+/// サイト自身の通常導線にある「続ける」ボタン（Amazon のインタースティシャル等）。
+///
+/// Amazon.co.jp は自動取得と見なした相手に、まず「ショッピングを続ける」ボタン
+/// だけの頁を HTTP 200 で返す。人が踏むのと同じボタンを押せば本編に進む
+/// （実測: 約2秒で本編表示、画像 CAPTCHA は出なかった）。CAPTCHA の解読ではなく
+/// サイトの通常の導線を辿るだけなので、対象はこの語のボタンだけに限る。
+const GATE_CLICK_JS: &str = r##"(() => {
+  const norm = (s) => (s || "").replace(/\s+/g, "").trim();
+  // 本物の関門は validateCaptcha フォームの中の送信ボタンだけ。
+  // 通常頁のナビ（アカウントのフライアウト）にも同じ文言のリンクがあり、
+  // 語だけで探すと本編の頁で誤って押してしまう（実測: 商品頁で発生）。
+  const form = document.querySelector("form[action*='validateCaptcha'], form[action*='errors_page']");
+  if (form) {
+    const b = form.querySelector("button[type=submit], input[type=submit], button");
+    if (b) { try { b.click(); return true; } catch (e) { return false; } }
+    return false;
+  }
+  // フォームを持たない型は、頁そのものが関門（題名が関門）のときだけ対象にする。
+  if ((document.title || "").indexOf("お買い物を続ける") >= 0) {
+    const els = Array.from(document.querySelectorAll("button, a"));
+    for (const el of els) {
+      const t = norm(el.innerText || el.textContent);
+      if (t && t.length <= 32 && t.indexOf("ショッピングを続ける") >= 0) {
+        try { el.click(); return true; } catch (e) { return false; }
+      }
+    }
+  }
+  return false;
+})()"##;
+
+/// インタースティシャルの「続ける」ボタンがあれば押して、本編の読み込みを少し待つ。
+/// 押したら真。遷移で評価の文脈が壊れた場合は、押せて遷移が始まった可能性が高い
+/// ので真を返し、呼び出し側の再待機に任せる。
+fn pass_gate(conn: &mut Spawned, session: &str) -> bool {
+    match conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": GATE_CLICK_JS, "returnByValue": true }),
+        Some(session),
+    ) {
+        Ok(out) => {
+            let clicked = out
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if clicked {
+                eprintln!("[webfossil] インタースティシャルの「ショッピングを続ける」を押しました");
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            clicked
+        }
+        Err(e) => {
+            eprintln!("[webfossil] インタースティシャルの確認で評価が切れました（遷移中とみて続行）: {e}");
+            std::thread::sleep(Duration::from_millis(1500));
+            true
+        }
+    }
+}
+
+/// URL のパス部分だけを取り出す（戻り先の比較用）。
+fn path_of(url: &str) -> String {
+    match url.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => rest[i..]
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_string(),
+            None => "/".to_string(),
+        },
+        None => String::new(),
+    }
+}
+
+/// いま開いている頁のパス。遷移中で取れなければ空。
+fn current_path(conn: &mut Spawned, session: &str) -> String {
+    conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": "location.pathname", "returnByValue": true }),
+        Some(session),
+    )
+    .ok()
+    .and_then(|v| {
+        v.get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    })
+    .unwrap_or_default()
+}
+
+/// 関門を通し、戻り先が目標の頁でなければ元の URL へ戻る。
+///
+/// Amazon の関門フォームは戻り先（amzn-r）が "/" 固定で返ることがあり、
+/// 商品頁から通ってもトップへ落とされる（実測）。人がやるのと同じく、
+/// 落とされたら元の頁を開き直す。通過でセッションが通っているので、
+/// 開き直した先は本編が返る。戻った先で関門が再び出たら一度だけ通し直す。
+fn pass_gate_and_return(conn: &mut Spawned, session: &str, url: &str) -> bool {
+    if !pass_gate(conn, session) {
+        return false;
+    }
+    let target = path_of(url);
+    let now = current_path(conn, session);
+    if !target.is_empty() && target != "/" && !now.is_empty() && now != target {
+        eprintln!(
+            "[webfossil] 関門の戻り先が {now} で目標 {target} と違うので、元の頁へ戻ります"
+        );
+        if navigate(conn, session, url).is_ok() {
+            std::thread::sleep(Duration::from_millis(800));
+            pass_gate(conn, session);
+        }
+    }
+    true
+}
+
 /// 概要欄を開き、コメント欄まで送って遅延画像を読ませ、畳まれた返信を開いたうえで、
 /// 増えた分が落ち着くまで待つ。
 ///
@@ -1373,6 +1798,11 @@ fn capture_in_page(
 /// だけに別の Chrome を回す経路（`capture_blocking`）の両方から呼ぶ。同じ手順を
 /// 二度書くと、片方だけ直して食い違う（過去に待ち時間の下限で実際に食い違った）。
 fn interact_and_settle(conn: &mut Spawned, session: &str, fast: bool) -> Result<()> {
+    // インタースティシャル（Amazon の「ショッピングを続ける」）が残っていると、
+    // この後の操作は全部その頁に対して空振りする。先に通常導線を通しておく。
+    if !fast {
+        pass_gate(conn, session);
+    }
     // どの段が高いのかは勘で決めず、毎回ログに出す（5 秒化の当てどころ）。
     let t0 = std::time::Instant::now();
     let interacted = conn.call(
@@ -2610,18 +3040,35 @@ struct Spawned {
     tx: File,
     rx: Receiver<Value>,
     next_id: u64,
+    /// 永続プロファイルを使っているか。使っている間は門番を握り続け、
+    /// プロファイルのディレクトリも消さない。
+    persistent: bool,
+    _gate: Option<GateHold>,
 }
 
 impl Spawned {
-    fn start(chrome: &std::path::Path, dir: &std::path::Path) -> Result<Self> {
+    fn start(chrome: &std::path::Path, dir: &std::path::Path, persistent: bool) -> Result<Self> {
+        // 永続プロファイルは同時に 1 本だけ。門番を取り、Chrome が生きている間
+        // （＝この Spawned が生きている間）握り続ける。埋まっていれば起動しない。
+        let gate = if persistent {
+            match profile_gate().try_acquire() {
+                Some(h) => Some(h),
+                None => bail!("永続プロファイルは使用中です"),
+            }
+        } else {
+            None
+        };
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         // 3 番と 4 番に重ならないよう、いったん 10 番以降へ複製してから dup2 する。
         let child_in = dup_high(in_read)?;
         let child_out = dup_high(out_write)?;
         let mut cmd = Command::new(chrome);
-        cmd.arg("--headless=new")
-            .arg("--disable-gpu")
+        // headed 指定のときは --headless=new を付けない（Xvfb 等の画面で開く）。
+        if !chrome_headed() {
+            cmd.arg("--headless=new");
+        }
+        cmd.arg("--disable-gpu")
             .arg("--no-sandbox")
             .arg("--disable-dev-shm-usage")
             .arg("--hide-scrollbars")
@@ -2630,7 +3077,7 @@ impl Spawned {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--mute-audio")
-            .arg(format!("--user-agent={}", crate::render::UA))
+            .arg(format!("--user-agent={}", chrome_ua(chrome)))
             .arg("--disable-blink-features=AutomationControlled")
             .arg("--autoplay-policy=no-user-gesture-required")
             .arg(format!("--user-data-dir={}", dir.display()))
@@ -2692,6 +3139,8 @@ impl Spawned {
             tx,
             rx,
             next_id: 1,
+            persistent,
+            _gate: gate,
         })
     }
 
@@ -3305,6 +3754,45 @@ mod tests {
              <button aria-expanded=\"false\">社会</button>"
         ))
         .contains("カテゴリ"));
+    }
+
+    #[test]
+    fn interstitial_is_detected_only_in_actionable_places() {
+        // Amazon のインタースティシャル（フォームの中のボタン）。
+        assert!(looks_interstitial(
+            "<html><body><form method=\"get\" action=\"/\"><button type=\"submit\">ショッピングを続ける</button></form></body></html>"
+        ));
+        // input の value に入る型。
+        assert!(looks_interstitial(
+            "<html><body><input type=\"submit\" value=\"ショッピングを続ける\"></body></html>"
+        ));
+        // Cloudflare の確認画面。
+        assert!(looks_interstitial(
+            "<html><head><title>Just a moment...</title></head><body>確認</body></html>"
+        ));
+        // 本文の地の文に出るだけなら関門ではない。
+        assert!(!looks_interstitial(
+            "<html><body><p>Amazon では「ショッピングを続ける」を押すと進める。</p></body></html>"
+        ));
+        // 通常頁は関門ではない。
+        assert!(!looks_interstitial(
+            "<html><body><p>ただの本文です。</p></body></html>"
+        ));
+        // 大きい本編の頁は、ナビのボタンに同じ文言があっても関門ではない
+        // （実測: Amazon の商品頁のフライアウトに同文言のリンクがある）。
+        let big = format!(
+            "<html><body><nav><button>ショッピングを続ける</button></nav>{}</body></html>",
+            "あ".repeat(60_000)
+        );
+        assert!(!looks_interstitial(&big));
+        // 関門は操作つき取得の対象にもなる。
+        assert!(needs_interaction(
+            "<html><body><form><button>ショッピングを続ける</button></form></body></html>"
+        ));
+        assert!(interaction_reasons(
+            "<html><body><form><button>ショッピングを続ける</button></form></body></html>"
+        )
+        .contains("関門"));
     }
 
     #[test]

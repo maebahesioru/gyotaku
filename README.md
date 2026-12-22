@@ -518,6 +518,10 @@ Google マップの「ログインして Google マップを最大限に活用�
 
 実測（entry.uuum.jp）: 描画で取り直した魚拓 `eItSP9SKpArvDhESWXXHdw` で spacer は1個（813px）、次節の上端は 892px（ヒーロー底 813px＋自前バー 79px）と一致し、タイトルと次節の重なりが消えた。ヒーロー背景の YouTube iframe は自己完結を壊すため復元せず、背景は黒いまま。
 
+追記（2026-12-22）: 「ヒーロー」と誤認されうる対象に、同意管理の全面ラッパ（例: Osano の `.osano-cm-window`）がある。本体は透明で、実際に描かれるのは下部の帯だけ（被覆率の実測約15%）なのに、全面 absolute というだけで座らせると本文の前に画面一杯の空白が入る（実測: Flickr Explore の魚拓 `XiDjw5koRfx7ya7NyhsaJg` で本文の上端が 958px まで押し下げられ、初回表示が真っ白になった）。`seatHeroes()` に判定を追加し、本体に背景（色・画像）が無く、メディア要素でもなく、子孫のうち実際に描かれる要素（display:none / visibility:hidden / opacity:0 を除く）の被覆率が 35% 未満の候補はヒーローとして扱わない。修正後は同魚拓で本文の上端が 58px（自前バーの直下）に戻り、画像 100/100 loaded のまま。動画・画像を子孫に持つ本物のヒーローは被覆率がほぼ 100% になるため、従来の座らせはそのまま効く。
+
+追記（2026-12-22、エージェント向けメタ）: 魚拓ページの外枠（`service.rs` の `render_prefix`）に機械可読メタを追加した。原本の meta description があれば `<meta name="description">` を付け、JSON-LD（schema.org WebPage: name / url / isBasedOn=元URL / dateCreated=保存日時UTC / inLanguage）を埋める。外枠は配信時に `refresh_page_chrome` で組み直されるため、既存の魚拓にも再取得なしで反映される。
+
 #### 画面に描かれた絵は、引き取る前に画像として写し取る
 
 Google マップの地図は `<canvas>` に描かれている。sanitize は `<canvas>` を落とす（後述の表）ので、

@@ -848,6 +848,27 @@ const SCRIPT: &str = r##"
       var zi = parseInt(cs.zIndex, 10);
       if (!isNaN(zi) && zi < 0) { continue; }
       if (el.hasAttribute('data-gy-veil-clamped')) { continue; }
+      // 自分では何も描いていない透明な全面ラッパ（同意管理の窓など）も
+      // ヒーローではない。本体に背景が無く子孫の描画被覆率が低い窓を
+      // ヒーローと誤認すると、本文の前に画面一杯の空白が入る
+      // （実測: Flickr の osano 窓。被覆率は下部の帯のみで約 15%）。
+      if (el.tagName !== 'IMG' && el.tagName !== 'VIDEO' && el.tagName !== 'CANVAS'
+          && cs.backgroundImage === 'none'
+          && (cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)')) {
+        var hr = el.getBoundingClientRect();
+        var harea = hr.width * hr.height, hcovered = 0;
+        var hkids = el.querySelectorAll('*');
+        for (var hk = 0; hk < hkids.length; hk++) {
+          var hcs = window.getComputedStyle(hkids[hk]);
+          if (!hcs || hcs.display === 'none' || hcs.visibility === 'hidden' || hcs.opacity === '0') { continue; }
+          var hkr = hkids[hk].getBoundingClientRect();
+          if (!hkr.width || !hkr.height) { continue; }
+          var hx1 = Math.max(hkr.left, hr.left), hx2 = Math.min(hkr.right, hr.right);
+          var hy1 = Math.max(hkr.top, hr.top), hy2 = Math.min(hkr.bottom, hr.bottom);
+          if (hx2 > hx1 && hy2 > hy1) { hcovered += (hx2 - hx1) * (hy2 - hy1); }
+        }
+        if (harea > 0 && hcovered < harea * 0.35) { continue; }
+      }
       var r = el.getBoundingClientRect();
       if (r.width < vw * 0.85 || r.height < vh * 0.6 || r.height > vh * 1.2) { continue; }
       if (r.top > vh * 0.1) { continue; }
@@ -1159,6 +1180,35 @@ const SCRIPT: &str = r##"
       if (changed) { p2.setAttribute('data-gy-stackfix', '1'); }
     }
   }
+  // Alpine.js の x-show パネルは JS が inline display:none で出し入れする。
+  // 静止した保存物では Alpine が走らず、SSR が出した 1 枚だけが開いたまま残る
+  // (実測: Datadog のメガメニュー 11 枚中 1 枚だけ inline なしで全面表示)。
+  // 同一親に 3 枚以上の x-show 兄弟があり大半が inline で隠れているのに
+  // 少数だけ隠れていない場合は、その少数も閉じる。
+  function hideLoneXShow() {
+    var all = doc.querySelectorAll('.g-page [x-show]');
+    var groups = new Map();
+    for (var i = 0; i < all.length; i++) {
+      var p = all[i].parentElement;
+      if (!p) { continue; }
+      if (!groups.has(p)) { groups.set(p, []); }
+      groups.get(p).push(all[i]);
+    }
+    groups.forEach(function (list) {
+      if (list.length < 3) { return; }
+      var hidden = 0;
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].style && list[j].style.display === 'none') { hidden++; }
+      }
+      if (hidden < list.length - 1 || hidden < 2) { return; }
+      for (var k = 0; k < list.length; k++) {
+        var el = list[k];
+        if (el.style && el.style.display === 'none') { continue; }
+        el.style.setProperty('display', 'none', 'important');
+        el.setAttribute('data-gy-xhide', '1');
+      }
+    });
+  }
   // 配信側では遅延読込が発火しないまま未読込の img が残る頁がある（実測: TVer。
   // 素材は保存済みで complete=false・naturalWidth=0 のまま）。素材は同一サーバの
   // ローカル配信なので、未読込の lazy 画像は eager に倒して読ませる。
@@ -1175,6 +1225,7 @@ const SCRIPT: &str = r##"
     paintBackdrop();
     fixCollapsedRoot();
     revealFrozen();
+    hideLoneXShow();
     eagerLazy();
     // 判定は boot 直後ではなく少し置いてから。ヒーロー等を後から寸法決めする
     // 処理（seatHeroes 等）より先に測ると、一時的な 0 高さを潰れと誤判定する。
@@ -2124,6 +2175,7 @@ mod tests {
         assert!(SCRIPT.contains("data-gy-bgfix"), "塗り直し済みの印が無い");
         assert!(SCRIPT.contains("function revealFrozen()"), "凍結した opacity:0 の戻しが無い");
         assert!(SCRIPT.contains("data-gy-stackfix"), "積み重なった回転子の解消が無い");
+        assert!(SCRIPT.contains("data-gy-xhide"), "開いたままの x-show パネルの解消が無い");
         assert!(SCRIPT.contains("data-gy-revealed"), "凍結戻しの目印が無い");
         assert!(SCRIPT.contains("function eagerLazy()"), "配信時の lazy 倒しが無い");
         assert!(
