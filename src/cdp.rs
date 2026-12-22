@@ -1269,9 +1269,19 @@ fn dump_dom_ready(
     // SPA が API 失敗でエラー表示のまま固まることがある（Misskey 実測:
     // ノート頁が「問題が発生しました」のプレースホルダで保存された）。
     // エラー表示なら一度だけ開き直し、エラーが消えた方／中身の多い方を採用する。
+    // ただし本文が厚い頁は、エラー文言が本文や埋め込み文言集に出てくるだけの
+    // ことがある（GitHub の頁にその文言を含むコミット題名が載る等）ので、
+    // 取り直しは「本文が薄い＝中身がエラーに置き換わっている」頁に限る。
     if has_app_error(&dom) {
-        eprintln!("[webfossil] アプリのエラー表示を検知しました。開き直して取り直します");
-        if navigate(conn, session, url).is_ok() {
+        eprintln!("[webfossil] アプリのエラー表示を検知しました。本文の薄さを確認します");
+        let text_len = eval_string(conn, session, CONTENT_SIG_JS)
+            .and_then(|sig| sig.split('|').nth(1).and_then(|v| v.trim().parse::<u64>().ok()));
+        if text_len.is_some_and(|n| n >= 4000) {
+            eprintln!(
+                "[webfossil] エラー文言はありますが本文が厚いため取り直しません（本文 {} 字）",
+                text_len.unwrap_or(0)
+            );
+        } else if navigate(conn, session, url).is_ok() {
             let _ = wait_for_content(conn, session, cap, floor, false);
             if pass_gate_and_return(conn, session, url) {
                 let _ = wait_for_content(conn, session, cap, floor, false);
