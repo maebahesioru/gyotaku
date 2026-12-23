@@ -2491,9 +2491,28 @@ const TABS_JS: &str = r##"(async () => {
 /// に書き残す。値の大きい追跡用属性（data-gtm-* 等）は見た目に効かないので拾わない。
 /// 走査は 10 秒で打ち切る（属性の多い頁でも取得を止めない）。
 const STATE_ATTR_JS: &str = r##"(() => {
+  // 署名は「属性を外したら見た目が変わるか」を広く拾うための computed style の
+  // 抜粋。以前は display/visibility/opacity/height だけだったため、Primer の
+  // PageLayout が data-position で決める order や、Button が data-variant で
+  // 決める背景色のように、並び順・余白・色だけを変える属性を取りこぼし、
+  // GitHub のリポジトリ頁でサイドバーが左へ寄る崩れになった（2026-12-23 実測）。
+  const SIG_PROPS = ['display','visibility','opacity','height','width',
+    'minHeight','maxHeight','minWidth','maxWidth',
+    'order','position','top','right','bottom','left','zIndex',
+    'flexDirection','flexGrow','flexShrink','flexBasis',
+    'marginTop','marginRight','marginBottom','marginLeft',
+    'paddingTop','paddingRight','paddingBottom','paddingLeft',
+    'color','backgroundColor','fontSize','fontWeight','lineHeight',
+    'textAlign','letterSpacing','textTransform','whiteSpace',
+    'transform','overflowX','overflowY','float','clear','verticalAlign',
+    'gridColumnStart','gridColumnEnd','gridRowStart','gridRowEnd',
+    'justifyContent','alignItems','objectFit','aspectRatio',
+    'borderTopLeftRadius','borderTopRightRadius',
+    'borderBottomLeftRadius','borderBottomRightRadius',
+    'cursor','pointerEvents','fill','stroke'];
   const SIG = (el) => {
     const s = getComputedStyle(el);
-    return [s.display, s.visibility, s.opacity, s.height].join('|');
+    return SIG_PROPS.map(p => s[p]).join('|');
   };
   const t0 = performance.now();
   let kept = 0;
@@ -4073,6 +4092,10 @@ mod tests {
         assert!(
             STATE_ATTR_JS.contains("performance.now()"),
             "属性が多い頁で止まるようにする"
+        );
+        assert!(
+            STATE_ATTR_JS.contains("'order'") && STATE_ATTR_JS.contains("'backgroundColor'"),
+            "並び順と色だけを変える data 属性も見た目として拾う（GitHub のサイドバー反転対策）"
         );
         assert!(
             src.contains("見た目を決めている data 属性"),
