@@ -1191,6 +1191,14 @@ const KEPT_DATA_ATTRIBUTES: [&str; 17] = [
 
 /// この data 属性は配色の切り替えに使われるので残す、という判定。
 pub fn keeps_data_attribute(name: &str) -> bool {
+    // Vue のスコープ付き CSS は `data-v-<hash>` 属性を目印に規則を当てる。
+    // 値は空で JS の目印にはならず、落とすと `.menu[data-v-…]{display:none}`
+    // のような規則が外れて、閉じているはずのメニューが全部開いたまま保存される
+    //（2026-12-23 vite.dev で実測。特に描画が間に合わず素の HTML で保存した
+    // 頁では取得時の見た目判定が働かないため、常時残す）。
+    if name.starts_with("data-v-") {
+        return true;
+    }
     KEPT_DATA_ATTRIBUTES.contains(&name)
 }
 

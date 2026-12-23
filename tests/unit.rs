@@ -1184,6 +1184,29 @@ fn flatten_nested_buttons_keeps_script_and_style_intact() {
 }
 
 #[test]
+fn vue_scoped_css_anchor_attributes_survive() {
+    // Vue のスコープ付き CSS は data-v-<hash> を目印に当たる。落とすと
+    // `.menu[data-v-…]{display:none}` が外れ、閉じたメニューが全部開く
+    //（2026-12-23 vite.dev で実測）。
+    let html = concat!(
+        r#"<html><body><div class="menu" data-v-d6711eca="" data-track-id="t1">"#,
+        r#"<span>x</span></div></body></html>"#
+    );
+    let base = Url::parse("https://example.com/").unwrap();
+    let p = sanitize::prepare(html, &base).expect("prepare");
+    let div = p.doc.select_first("div").expect("div が消えた");
+    assert_eq!(
+        div.attributes.borrow().get("data-v-d6711eca"),
+        Some(""),
+        "Vue のスコープ CSS の目印まで捨てている"
+    );
+    assert!(
+        div.attributes.borrow().get("data-track-id").is_none(),
+        "追跡用の data 属性が残っている"
+    );
+}
+
+#[test]
 fn theme_data_attributes_survive_but_tracking_ones_do_not() {
     // Bootstrap 5.3 以降は `data-bs-theme="dark"` が色の変数を切り替える。
     // これを落とすと暗いナビの文字だけ既定の黒へ戻る（m22347 の実例）。
