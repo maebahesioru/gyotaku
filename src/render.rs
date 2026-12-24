@@ -191,6 +191,27 @@ pub fn has_shadow_components(html: &str) -> bool {
     false
 }
 
+/// クライアント側の取得で後から埋まる節を持つ SSR 頁かどうか。
+///
+/// Vue 系の SSR は、非同期コンポーネントや条件分岐の場所に空コメント
+/// `<!---->` を埋めて返す。スポンサー壁のようにデータ取得が終わるまで
+/// 器だけの節は、素の HTML には見出ししか残らない（実測: vuejs.org。
+/// 素の HTML に `<!---->` が 129 件あり、スポンサーロゴ 33 枚は
+/// automation.vuejs.org/data.json の取得後にしか DOM に現れず、素の
+/// 保存では節ごと欠けた。第5・第6ラウンド）。プレースホルダが僅かな
+/// 頁は静的な条件分岐と見分けがつかないので、実行スクリプトがあり、
+/// かつ件数がまとまっている頁だけを描画に回す。
+pub fn has_client_filled_sections(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let has_script = lower.contains("type=\"module\"")
+        || lower.contains("type='module'")
+        || lower.contains("<script src=");
+    if !has_script {
+        return false;
+    }
+    html.matches("<!---->").count() >= 20
+}
+
 #[cfg(test)]
 mod shadow_component_tests {
     use super::has_shadow_components;
@@ -232,6 +253,38 @@ mod shadow_component_tests {
     fn plain_static_pages_stay_unrendered() {
         let page = "<html><body><h1>記事</h1><p>ただの静的な本文。</p></body></html>";
         assert!(!has_shadow_components(page));
+    }
+}
+
+#[cfg(test)]
+mod client_filled_section_tests {
+    use super::has_client_filled_sections;
+
+    #[test]
+    fn ssr_page_with_many_async_placeholders_needs_a_render() {
+        // 実測 vuejs.org の形: 本文テキストは厚いが、スポンサー節は
+        // クライアント側の取得が終わるまで器しかない。
+        let ph = "<!---->".repeat(24);
+        let page = format!(
+            "<html><head><script type=\"module\" src=\"/assets/app.js\"></script></head>\
+             <body><h1>Vue.js</h1><section id=\"spsrs\"><h2>Platinum Sponsors</h2>\
+             <div class=\"spsr-container\">{ph}</div></section><p>本文テキスト。</p></body></html>"
+        );
+        assert!(has_client_filled_sections(&page));
+    }
+
+    #[test]
+    fn a_few_placeholders_are_just_static_conditionals() {
+        let page = "<script type=\"module\" src=\"/x.js\"></script>\
+                    <body><div><!----></div><p>本文。</p></body>";
+        assert!(!has_client_filled_sections(page));
+    }
+
+    #[test]
+    fn placeholders_without_scripts_cannot_be_filled_later() {
+        let ph = "<!---->".repeat(30);
+        let page = format!("<body><div>{ph}</div></body>");
+        assert!(!has_client_filled_sections(&page));
     }
 }
 
