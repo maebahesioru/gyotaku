@@ -2489,7 +2489,8 @@ const TABS_JS: &str = r##"(async () => {
 
 /// 各 data 属性を一時的に外し、computed style が変わったものだけを `data-gy-keep`
 /// に書き残す。値の大きい追跡用属性（data-gtm-* 等）は見た目に効かないので拾わない。
-/// 走査は 10 秒で打ち切る（属性の多い頁でも取得を止めない）。
+/// 走査の実判定は 10 秒で打ち切る（属性の多い頁でも取得を止めない）。
+/// 打ち切り後に残った属性は、落とすと崩れる側に倒して保持する。
 const STATE_ATTR_JS: &str = r##"(() => {
   // 署名は「属性を外したら見た目が変わるか」を広く拾うための computed style の
   // 抜粋。以前は display/visibility/opacity/height だけだったため、Primer の
@@ -2506,16 +2507,36 @@ const STATE_ATTR_JS: &str = r##"(() => {
     'textAlign','letterSpacing','textTransform','whiteSpace',
     'transform','overflowX','overflowY','float','clear','verticalAlign',
     'gridColumnStart','gridColumnEnd','gridRowStart','gridRowEnd',
+    'gridTemplateColumns','gridTemplateRows','columnGap','rowGap',
+    'flexWrap','backgroundImage',
     'justifyContent','alignItems','objectFit','aspectRatio',
     'borderTopLeftRadius','borderTopRightRadius',
     'borderBottomLeftRadius','borderBottomRightRadius',
     'cursor','pointerEvents','fill','stroke'];
-  const SIG = (el) => {
-    const s = getComputedStyle(el);
-    return SIG_PROPS.map(p => s[p]).join('|');
+  const SIG_OF = (s) => SIG_PROPS.map(p => s[p]).join('|');
+  const SIG = (el) => SIG_OF(getComputedStyle(el));
+  // 擬似要素は content 自体が属性で決まることがある（バッジ数字等）ため、
+  // content を先頭に付けて署名に含める。
+  const SIG_PSEUDO = (el, pseudo) => {
+    const s = getComputedStyle(el, pseudo);
+    return s.content + '|' + SIG_OF(s);
+  };
+  // 属性の効き方は要素自身だけではない: `[data-x] .child {…}` のように
+  // 子孫に効く規則と、::before / ::after に効く規則も、外す前後で比べる。
+  // 子孫は最大300件まで（巨大な器では先頭側だけになるが、自身のみより広い）。
+  const SIG_SUBTREE = (el) => {
+    let out = SIG(el);
+    for (const pseudo of ['::before', '::after']) {
+      try { out += '#' + SIG_PSEUDO(el, pseudo); } catch (e) {}
+    }
+    const kids = el.querySelectorAll('*');
+    const cap = Math.min(kids.length, 300);
+    for (let k = 0; k < cap; k++) { out += '#' + SIG(kids[k]); }
+    return out;
   };
   const t0 = performance.now();
   let kept = 0;
+  let exhausted = false;
   const nodes = document.querySelectorAll('*');
   for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i];
@@ -2533,11 +2554,18 @@ const STATE_ATTR_JS: &str = r##"(() => {
     try { for (const a of el.getAnimations()) { try { a.finish(); } catch (e) {} } } catch (e) {}
     const keep = [];
     for (const name of names) {
-      if (performance.now() - t0 > 10000) { break; }
       const val = el.getAttribute(name);
-      const before = SIG(el);
+      if (exhausted || performance.now() - t0 > 10000) {
+        exhausted = true;
+        // 判定できなかった属性は保持側に倒す: 予算切れで一律に落とすと、
+        // 巨大な頁の後半要素の状態属性が落ちて保存物が崩れるため。
+        // 値が大きいもの（埋め込みデータ等）は見た目の状態ではないので除く。
+        if (val !== null && val.length <= 256) { keep.push(name); }
+        continue;
+      }
+      const before = SIG_SUBTREE(el);
       el.removeAttribute(name);
-      const changed = SIG(el) !== before;
+      const changed = SIG_SUBTREE(el) !== before;
       el.setAttribute(name, val);
       if (changed) { keep.push(name); }
     }
@@ -4027,6 +4055,66 @@ mod tests {
             "理由が動画だけのときに軽量経路へ回す"
         );
         assert!(svc.contains("cdp::capture_controls_only"), "呼び出しがある");
+    }
+
+    #[test]
+    fn round2_state_attr_signature_covers_container_layout_props() {
+        // 第2ラウンド再現テスト（2026-12-24）: data 属性で「器そのもの」の
+        // 段組み・間隔・背景画像を切り替える頁（EC の一覧/グリッド切替、
+        // ニュースの表示切替等）では、属性を外すと gridTemplateColumns や
+        // columnGap、backgroundImage が変わる。署名に無いと「見た目が変わらない」
+        // と誤判定して属性を落とし、保存物で段組みが崩れる（第1ラウンドの
+        // GitHub order 取りこぼしと同型）。
+        for prop in [
+            "'gridTemplateColumns'",
+            "'gridTemplateRows'",
+            "'columnGap'",
+            "'rowGap'",
+            "'flexWrap'",
+            "'backgroundImage'",
+        ] {
+            assert!(
+                STATE_ATTR_JS.contains(prop),
+                "見た目判定の署名に {prop} を含める"
+            );
+        }
+    }
+
+    #[test]
+    fn round3_state_attr_signature_covers_descendants_and_pseudo_elements() {
+        // 第3ラウンド再現テスト（2026-12-24）: `[data-collapsed] .label {…}` の
+        // ように子孫に効く規則や、`::after { content: attr(data-count) }` の
+        // ように擬似要素に効く規則は、属性を持つ要素自身の computed style
+        // だけを比べる現行の署名では検出できない。署名は子孫要素と
+        // ::before / ::after の computed style まで含めること。
+        assert!(
+            STATE_ATTR_JS.contains("el.querySelectorAll('*')"),
+            "署名に子孫要素の computed style を含める"
+        );
+        assert!(
+            STATE_ATTR_JS.contains("'::before'") && STATE_ATTR_JS.contains("'::after'"),
+            "署名に擬似要素の computed style を含める"
+        );
+        assert!(
+            STATE_ATTR_JS.contains("SIG_SUBTREE"),
+            "要素自身＋子孫＋擬似要素の合算署名で比較する"
+        );
+    }
+
+    #[test]
+    fn round3_state_attr_timeout_keeps_untested_attributes() {
+        // 第3ラウンド再現テスト（2026-12-24）: 判定が10秒の予算を超えたとき、
+        // 現行コードは残りの属性を無条件に落とすため、巨大な DOM の頁では
+        // 後半の要素の状態属性が落ちて崩れる。予算切れ以降は「判定できなかった
+        // 属性は保持側に倒す」こと（値が大きい埋め込みデータ等は除く）。
+        assert!(
+            STATE_ATTR_JS.contains("exhausted"),
+            "予算切れをまたいで保持する状態を持つ"
+        );
+        assert!(
+            STATE_ATTR_JS.contains("判定できなかった属性は保持側に倒す"),
+            "予算切れ時は未判定の属性を保持する分岐がある"
+        );
     }
 
     #[test]

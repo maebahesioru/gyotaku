@@ -1369,6 +1369,83 @@ fn state_attributes_marked_at_capture_are_restored_but_the_marker_is_not() {
 }
 
 #[test]
+fn round3_headless_ui_attributes_survive_plain_html_prepare() {
+    // 第3ラウンド検証（2026-12-24）: fixture-headless-ui.html と同じ構造を
+    // 素の HTML 保存パス（sanitize::prepare）に通す。Headless UI v2 の状態
+    // 属性は常時保持リスト入りしたので落ちないこと。無関係な data 属性は
+    // 従来どおり落ちること。
+    let html = concat!(
+        r#"<html><body>"#,
+        r#"<div class="disclosure" data-closed><div class="panel">閉</div></div>"#,
+        r#"<div class="disclosure" data-open><div class="panel">開</div></div>"#,
+        r#"<span class="check" data-checked>同意</span>"#,
+        r#"<span class="check" data-disabled>無効</span>"#,
+        r#"<li class="option" data-selected data-active data-highlighted>候補</li>"#,
+        r#"<div class="misc" data-tracking-id="abc123">x</div>"#,
+        r#"</body></html>"#
+    );
+    let base = Url::parse("https://example.com/").unwrap();
+    let p = sanitize::prepare(html, &base).expect("prepare");
+    let disclosures: Vec<_> = p.doc.select(".disclosure").expect("disclosure").collect();
+    assert_eq!(disclosures.len(), 2);
+    assert!(
+        disclosures[0].attributes.borrow().contains("data-closed"),
+        "data-closed が素の HTML パスで落ちた"
+    );
+    assert!(
+        disclosures[1].attributes.borrow().contains("data-open"),
+        "data-open が素の HTML パスで落ちた"
+    );
+    let checks: Vec<_> = p.doc.select(".check").expect("check").collect();
+    assert!(checks[0].attributes.borrow().contains("data-checked"), "data-checked が落ちた");
+    assert!(checks[1].attributes.borrow().contains("data-disabled"), "data-disabled が落ちた");
+    let option = p.doc.select_first(".option").expect("option");
+    for name in ["data-selected", "data-active", "data-highlighted"] {
+        assert!(option.attributes.borrow().contains(name), "{name} が落ちた");
+    }
+    let misc = p.doc.select_first(".misc").expect("misc");
+    assert!(
+        misc.attributes.borrow().get("data-tracking-id").is_none(),
+        "常時保持でも復元対象でもない data 属性が残っている"
+    );
+}
+
+#[test]
+fn round3_gy_keep_restores_grid_and_descendant_state_attributes() {
+    // 第3ラウンド検証（2026-12-24）: 描画パスの見た目判定（SIG_SUBTREE 化で
+    // 子孫・擬似要素まで対象）が「保持」と控えた属性は、sanitize 側で復元
+    // されること。対象は fixture-grid-toggle.html の data-view（器の段組み）と
+    // fixture-spa-tabs.html の data-current（子孫セレクタで効く属性）。
+    let html = concat!(
+        r#"<html><body>"#,
+        r#"<div class="items" data-view="grid" data-gy-keep="data-view" data-gtm-x="1">"#,
+        r#"<div class="card">1</div></div>"#,
+        r#"<div class="tabs" data-current="b" data-gy-keep="data-current">"#,
+        r#"<section class="panel panel-b">B</section></div>"#,
+        r#"</body></html>"#
+    );
+    let base = Url::parse("https://example.com/").unwrap();
+    let p = sanitize::prepare(html, &base).expect("prepare");
+    sanitize::strip_keep_markers(&p.doc);
+    let items = p.doc.select_first(".items").expect("items");
+    assert_eq!(
+        items.attributes.borrow().get("data-view"),
+        Some("grid"),
+        "器の段組みを決める data-view が復元されていない"
+    );
+    assert!(
+        items.attributes.borrow().get("data-gtm-x").is_none(),
+        "控えていない data 属性が残っている"
+    );
+    let tabs = p.doc.select_first(".tabs").expect("tabs");
+    assert_eq!(
+        tabs.attributes.borrow().get("data-current"),
+        Some("b"),
+        "子孫に効く data-current が復元されていない"
+    );
+}
+
+#[test]
 fn comments_empty_sees_loaded_threads_only() {
     // 器だけある状態。YouTube は 12000ms の描画ではこの形で返る。
     let shell = r#"<html><body><div id="comments"><div id="sections"></div></div></body></html>"#;

@@ -1160,7 +1160,7 @@ fn url_body(bytes: &[u8], mut j: usize) -> Option<(usize, usize)> {
 /// `data-gy-pop` は取得のときに開いて控えたメニューの中身（HTML 文字列）で、
 /// 配信時にだけ再生する。どれも値が CSS を選ぶか、配信側の自前スクリプトが
 /// 読むだけで、頁のスクリプトは動かせない（CSP も script-src を塞いでいる）。
-const KEPT_DATA_ATTRIBUTES: [&str; 17] = [
+const KEPT_DATA_ATTRIBUTES: [&str; 24] = [
     "data-bs-theme",
     "data-theme",
     "data-color-mode",
@@ -1187,6 +1187,16 @@ const KEPT_DATA_ATTRIBUTES: [&str; 17] = [
     // Radix 等の UI 部品は data-state（closed/open 等）で高さ・表示を切り替える。
     // これを落とすと閉じたはずのメニュー枠が展開したまま保存される。
     "data-state",
+    // Headless UI v2 は開閉・選択状態を data-state ではなく個別の属性で表す。
+    // 描画パスでは見た目判定で拾えるが、素の HTML で保存した頁では判定が
+    // 働かないため、data-state と同様に常時残す（値は状態語のみ）。
+    "data-open",
+    "data-closed",
+    "data-checked",
+    "data-disabled",
+    "data-selected",
+    "data-highlighted",
+    "data-active",
 ];
 
 /// この data 属性は配色の切り替えに使われるので残す、という判定。
@@ -2414,7 +2424,29 @@ fn split_top_commas(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::keeps_data_attribute;
     use super::scope_css;
+
+    #[test]
+    fn round2_headless_ui_state_attributes_survive() {
+        // 第2ラウンド再現テスト（2026-12-24）: Headless UI v2 は開閉・選択の
+        // 状態を data-open / data-checked 等の属性で持ち、Tailwind の
+        // data-[...] バリアントがその属性セレクタで見た目を決める。
+        // 描画パスでは STATE_ATTR_JS が拾うが、素の HTML で保存された頁では
+        // 常時保持リストに無いと落ちて、閉じたパネルが開いたまま保存される
+        //（Radix の data-state を常時保持にしたのと同じ理由）。
+        for name in [
+            "data-open",
+            "data-closed",
+            "data-checked",
+            "data-disabled",
+            "data-selected",
+            "data-highlighted",
+            "data-active",
+        ] {
+            assert!(keeps_data_attribute(name), "{name} は常時保持する");
+        }
+    }
 
     #[test]
     fn functional_roots_collapse_to_scope() {
