@@ -1691,3 +1691,15 @@ fn round4_flattened_shadow_content_survives_prepare() {
         "書き換え済みの shadow style が prepare で落ちた"
     );
 }
+
+#[test]
+fn round5_resource_cap_covers_picture_heavy_portals() {
+    // Guardian のトップは picture の source 667 本＋img の src 等で unique
+    // 約800本の素材を並べる。素材本数の上限がこれを下回ると、枠を超えた
+    // 分が URL の辞書順で切られ、本文の写真が無作為に src を失う
+    // （実測: 122枚中43枚が空欄。第5ラウンド）。
+    assert!(
+        webfossil::fetch::MAX_RESOURCES >= 1024,
+        "素材本数の上限が画像多用ポータルの実測（約800本）を下回っている"
+    );
+}

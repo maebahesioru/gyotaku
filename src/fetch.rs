@@ -20,7 +20,11 @@ pub const MAX_RESOURCE: usize = 8 * 1024 * 1024;
 /// サムネイルを並べるため、半分以上の img が src を失って空欄になっていた
 /// （ikioi-ranking.com は unique 439枚で 919/964 が空 img になった）。
 /// 実質的な歯止めは下の総バイト上限なので、本数はここまで緩めてよい。
-pub const MAX_RESOURCES: usize = 512;
+/// 512 ではまだ足りない頁がある: Guardian のトップは picture の source が
+/// 667 本あり、img の src と合わせると unique 約800本。枠を超えた分は
+/// URL の辞書順で切られるため、本文の写真が無作為に欠けた（実測: 122枚中
+/// 43枚が src/srcset を失い空欄。第5ラウンド）。2048 まで緩める。
+pub const MAX_RESOURCES: usize = 2048;
 /// 1ページの素材の総バイト上限。本数上限よりこちらが実質の予算で、
 /// 超えた分は保存せずに打ち切る（HTML と CSS は先に取るので残る）。
 pub const MAX_TOTAL_RESOURCES: usize = 64 * 1024 * 1024;
