@@ -65,7 +65,11 @@ fn resource_concurrency() -> usize {
 pub const CREATE_RATE_HOURLY: usize = 5;
 pub const CREATE_RATE_DAILY: usize = 20;
 /// 作成処理そのものの同時実行数。取得と描画が重いので小さく絞る。
-pub const CREATE_CONCURRENCY: usize = 2;
+/// 永続プロファイルの Chrome は同時に 1 本しか使えないため、2 本並走すると
+/// 後発の描画・操作段が門番待ちの上限（150 秒）で諦められ、薄い魚拓が
+/// 保存される（実測: vuejs.org のスポンサー壁が並走時に欠落。第6ラウンド）。
+/// 作成は 1 本に直列化し、後発はジョブのまま待たせる。
+pub const CREATE_CONCURRENCY: usize = 1;
 /// 同一 URL を作り直してよい間隔。これより新しい魚拓があれば作らずにそれを返す。
 pub const CREATE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 

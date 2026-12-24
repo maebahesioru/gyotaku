@@ -3001,6 +3001,15 @@ const CANVAS_JS: &str = r##"(() => {
       // 高さ100%の祖先チェーンは、保存側のスコープ化や canvas の除去で切れると 0 に潰れる
       // （実測: 焼き付け img が 1400x0）。切り取った高さを床として刻む。
       target.style.setProperty("min-height", ch + "px", "important");
+      // target までの中間の祖先にも、取得時の高さを床として刻む。中間箱が
+      // 高さ100%チェーンの断絶で 0 に潰れると、その overflow が兄弟の UI
+      // まで切り取り、焼き付けの白い絵だけが残る（実測: excalidraw の
+      // 操作 UI が高さ 0 の中間箱にクリップされ頁が真っ白に見えた。第6ラウンド）。
+      for (let anc = cv.parentElement; anc; anc = anc.parentElement) {
+        const ar = anc.getBoundingClientRect();
+        if (ar.height > 0) anc.style.setProperty("min-height", Math.round(ar.height) + "px", "important");
+        if (anc === target) break;
+      }
       im.style.setProperty("left", "0", "important");
       im.style.setProperty("top", "0", "important");
       im.style.setProperty("width", "100%", "important");
@@ -4367,6 +4376,23 @@ mod tests {
         assert!(
             CANVAS_JS.contains("w >= 8 && h >= 8"),
             "極小の飾り canvas は対象外のままにする"
+        );
+    }
+
+    #[test]
+    fn round6_canvas_fill_stamps_ancestor_chain() {
+        // 第6ラウンド再現テスト（2026-12-25）: 大きい canvas の fill 焼き付けは
+        // target にだけ min-height を刻んでいたため、中間の祖先（高さ100%
+        // チェーン）が保存側で 0 に潰れ、その overflow が兄弟の UI を切り取った
+        // （実測: excalidraw が真っ白）。canvas から target までの全祖先に
+        // 取得時の高さを床として刻むこと。
+        assert!(
+            CANVAS_JS.contains("for (let anc = cv.parentElement; anc; anc = anc.parentElement)"),
+            "canvas から target までの祖先をたどる"
+        );
+        assert!(
+            CANVAS_JS.contains("if (anc === target) break;"),
+            "target で止める（それより上には刻まない）"
         );
     }
 
