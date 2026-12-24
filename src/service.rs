@@ -1064,7 +1064,10 @@ async fn render_document(
         || interstitial
         || render::mode_label() == "always"
         || (render::mode_label() == "auto"
-            && (render::looks_script_driven(source) || thin || render::has_js_slider(source)));
+            && (render::looks_script_driven(source)
+                || thin
+                || render::has_js_slider(source)
+                || render::has_shadow_components(source)));
     if want_render {
         // 次は素の HTML を待たずに読み始められるよう、このホストを覚えておく。
         cdp::note_render_host(url.as_str());

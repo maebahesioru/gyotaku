@@ -144,6 +144,97 @@ pub fn has_js_slider(html: &str) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Web Components（shadow DOM を持つカスタム要素）が頁の見た目を担うかどうか。
+///
+/// SSR 済みで本文テキストが厚い頁は [`looks_script_driven`] をすり抜けるが、
+/// カスタム要素の実体（ボタンの中身やアイコンの SVG）は shadow DOM の中に
+/// しか無く、素の HTML には器だけが残る。描かずに保存すると要素が 0x0 に
+/// 潰れて本文の部品が消える（実測: shoelace.style。sl-button / sl-icon が
+/// 無サイズ化し、shadow 内の SVG が全欠落。第5ラウンド）。
+/// 宣言的 shadow DOM（template の shadowrootmode）がある頁は素の HTML の
+/// ままでもブラウザが組み立てるので対象外。定義スクリプトが無い頁の
+/// ハイフン要素はただの未知要素なので対象にしない。部品の種類が 1 つだけの
+/// 頁（時刻表示だけ等）は、描く利益より 6 秒の対価が重いので対象にしない。
+pub fn has_shadow_components(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("shadowrootmode") || lower.contains("shadowroot=") {
+        return false;
+    }
+    let has_script = lower.contains("type=\"module\"")
+        || lower.contains("type='module'")
+        || lower.contains("<script src=");
+    if !has_script {
+        return false;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic() {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            let name = &html[start..j];
+            if name.contains('-') && !names.contains(&name) {
+                names.push(name);
+                if names.len() >= 2 {
+                    return true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod shadow_component_tests {
+    use super::has_shadow_components;
+
+    #[test]
+    fn ssr_page_full_of_web_components_needs_a_render() {
+        // 実測 shoelace.style の形: 本文テキストは厚いが、部品の実体は
+        // shadow DOM の中だけにあり、素の保存では 0x0 に潰れる。
+        let page = "<html><head><script type=\"module\" src=\"/cdn/shoelace.js\"></script></head>\
+                    <body><h1>Shoelace</h1><p>本文テキストが十分にある紹介文。</p>\
+                    <sl-button href=\"/start\">Get Started</sl-button>\
+                    <sl-icon name=\"github\"></sl-icon>\
+                    <sl-input label=\"Name\"></sl-input></body></html>";
+        assert!(has_shadow_components(page));
+    }
+
+    #[test]
+    fn declarative_shadow_dom_renders_without_scripts() {
+        let page = "<script type=\"module\" src=\"/x.js\"></script>\
+                    <my-card><template shadowrootmode=\"open\"><p>中身</p></template></my-card>\
+                    <my-badge>3</my-badge>";
+        assert!(!has_shadow_components(page));
+    }
+
+    #[test]
+    fn custom_tags_without_definition_scripts_are_inert() {
+        let page = "<body><my-card>静的な中身</my-card><my-badge>3</my-badge></body>";
+        assert!(!has_shadow_components(page));
+    }
+
+    #[test]
+    fn a_single_component_kind_is_not_worth_a_render() {
+        let page = "<script type=\"module\" src=\"/x.js\"></script>\
+                    <body><relative-time datetime=\"2026-01-01\">Jan 1</relative-time></body>";
+        assert!(!has_shadow_components(page));
+    }
+
+    #[test]
+    fn plain_static_pages_stay_unrendered() {
+        let page = "<html><body><h1>記事</h1><p>ただの静的な本文。</p></body></html>";
+        assert!(!has_shadow_components(page));
+    }
+}
+
 #[cfg(test)]
 mod slider_tests {
     use super::has_js_slider;
