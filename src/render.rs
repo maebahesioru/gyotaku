@@ -212,6 +212,123 @@ pub fn has_client_filled_sections(html: &str) -> bool {
     html.matches("<!---->").count() >= 20
 }
 
+/// 本文の大きな部分が、スクリプトで出し入れされる初期非表示の器に
+/// 入っている頁かどうか。
+///
+/// アプリ系のトップ頁は、ランディング全体を `style="display:none"` の
+/// 器に入れて返し、初回訪問かどうかをスクリプトで判定してから表示する。
+/// 素の HTML を保存するとスクリプトが動かず、器が非表示のまま固定され、
+/// 本文が全部あるのに真っ白な魚拓になる（実測: photopea.com。器 #cap が
+/// display:none で本文 2,700 字超を抱え、魚拓では 0x0 に潰れて本文が
+/// 見えなかった。第7ラウンド）。描画段では取得用ブラウザの初回訪問
+/// 状態でスクリプトが表示側に倒すので、そちらへ回す。小さい隠し要素
+/// （メニューやモーダルの初期状態）は対価に見合わないので対象にしない。
+pub fn has_script_gated_content(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    let total = visible_text_chars(html);
+    if total < 800 {
+        return false;
+    }
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("style=") {
+        let attr_at = pos + rel;
+        let q = attr_at + "style=".len();
+        if q >= bytes.len() || (bytes[q] != b'"' && bytes[q] != b'\'') {
+            pos = q;
+            continue;
+        }
+        let quote = bytes[q];
+        let val_start = q + 1;
+        let Some(end_rel) = lower[val_start..].find(quote as char) else {
+            break;
+        };
+        let val_end = val_start + end_rel;
+        let style_val = lower[val_start..val_end].replace(' ', "");
+        pos = val_end + 1;
+        if !style_val.contains("display:none") {
+            continue;
+        }
+        // この属性を持つ開始タグの名前を特定する。
+        let Some(tag_open) = lower[..attr_at].rfind('<') else {
+            continue;
+        };
+        let name_start = tag_open + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+        {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            continue;
+        }
+        let tag = &lower[name_start..name_end];
+        // 中身を持たない要素や、隠すのが本来の意味の要素は数えない。
+        if matches!(
+            tag,
+            "script" | "style" | "template" | "input" | "img" | "br" | "hr" | "meta" | "link"
+                | "source" | "area" | "base" | "col" | "embed" | "param" | "track" | "wbr"
+        ) {
+            continue;
+        }
+        let Some(gt_rel) = lower[val_end..].find('>') else {
+            continue;
+        };
+        if gt_rel >= 1 && bytes[val_end + gt_rel - 1] == b'/' {
+            continue; // 自己終了タグには中身が無い
+        }
+        let inner_start = val_end + gt_rel + 1;
+        let inner = matching_inner(&lower, inner_start, tag);
+        let text = visible_text_chars(inner);
+        if text >= 600 && (text * 4 >= total || text >= 1500) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `start` から始まる要素の中身（同名タグの入れ子を数えた内側）を返す。
+/// 対応する閉じタグが無ければ末尾までを中身とみなす。
+fn matching_inner<'a>(lower: &'a str, start: usize, tag: &str) -> &'a str {
+    // バイト列で走査する（本文のマルチバイト文字の途中で &str を切ると panic する）。
+    // 切り出し位置は開始タグ直後と閉じタグの '<' で、どちらも ASCII 境界。
+    let bytes = lower.as_bytes();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let open = open.as_bytes();
+    let close = close.as_bytes();
+    let mut depth = 1i32;
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(close) {
+            depth -= 1;
+            if depth == 0 {
+                return &lower[start..i];
+            }
+            i += close.len();
+        } else if bytes[i..].starts_with(open) {
+            // `<divx` のような別タグを数えないよう、直後が名前の続きでないことを見る。
+            let after = i + open.len();
+            match bytes.get(after) {
+                Some(b) if b.is_ascii_alphanumeric() || *b == b'-' => {
+                    i = after;
+                }
+                _ => {
+                    depth += 1;
+                    i = after;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    &lower[start..]
+}
+
 #[cfg(test)]
 mod shadow_component_tests {
     use super::has_shadow_components;
@@ -285,6 +402,49 @@ mod client_filled_section_tests {
         let ph = "<!---->".repeat(30);
         let page = format!("<body><div>{ph}</div></body>");
         assert!(!has_client_filled_sections(&page));
+    }
+}
+
+#[cfg(test)]
+mod script_gated_content_tests {
+    use super::has_script_gated_content;
+
+    #[test]
+    fn landing_hidden_until_script_runs_needs_a_render() {
+        // 実測 photopea.com の形: 本文の大半が display:none の器の中にあり、
+        // 初回訪問ではスクリプトがそれを表示側に倒す。
+        let body_text = "オンライン写真エディタの紹介文。".repeat(60);
+        let page = format!(
+            "<html><head><script>var cap=document.getElementById('cap');</script></head>\
+             <body><div id=\"cap\" style=\"display:none;\"><h1>Free Online Photo Editor</h1>\
+             <p>{body_text}</p></div></body></html>"
+        );
+        assert!(has_script_gated_content(&page));
+    }
+
+    #[test]
+    fn a_small_hidden_menu_is_not_worth_a_render() {
+        let page = "<html><head><script src=\"/app.js\"></script></head><body>\
+                    <div style=\"display:none\"><p>メニューの項目が少し。</p></div>\
+                    <p>本文はこちらに十分ある。</p></body></html>"
+                    .to_string()
+            + &"<p>追加の本文。</p>".repeat(40);
+        assert!(!has_script_gated_content(&page));
+    }
+
+    #[test]
+    fn hidden_content_without_any_script_stays_as_is() {
+        let body_text = "隠れた本文。".repeat(200);
+        let page = format!(
+            "<body><div style=\"display:none\"><p>{body_text}</p></div></body>"
+        );
+        assert!(!has_script_gated_content(&page));
+    }
+
+    #[test]
+    fn plain_static_pages_stay_unrendered() {
+        let page = "<html><body><h1>記事</h1><p>ただの静的な本文。</p></body></html>";
+        assert!(!has_script_gated_content(page));
     }
 }
 
