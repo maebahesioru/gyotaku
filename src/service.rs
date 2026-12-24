@@ -162,6 +162,9 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new(data: PathBuf, base: String, proxy: Option<String>, allow_private: bool) -> Result<Arc<Self>> {
+        // 前回のプロセスが残した Chrome がプロファイルを握っていると描画が
+        // 全面失敗するので、起動のうちに片付ける（第6ラウンド）。
+        cdp::cleanup_stale_profile_chrome();
         tokio::fs::create_dir_all(data.join("pages")).await?;
         tokio::fs::create_dir_all(data.join("blobs")).await?;
         let db = Db::new(data.join("webfossil.sqlite3"));

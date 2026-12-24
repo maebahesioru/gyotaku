@@ -122,6 +122,85 @@ fn profile_busy() -> bool {
     profile_gate().is_busy()
 }
 
+/// 起動直後: 前回のプロセスが残した Chrome がプロファイルを握っていないか
+/// 調べ、握っていれば終わらせる。
+///
+/// 温め Chrome はサービスを再起動しても生き残ることがあり、残ると新しい
+/// Chrome が同じプロファイルを開けず、描画が全面失敗する（実測: 再起動の
+/// たびに発生し、その間の魚拓が素の HTML だけになった。第6ラウンド）。
+/// 起動直後なら、このプロファイルを使う Chrome は定義上すべて前回の残留。
+/// ロックの指す PID の cmdline が、このプロファイルを使う Chrome の
+/// ときだけ終わらせる（無関係なプロセスには触らない）。
+pub fn cleanup_stale_profile_chrome() {
+    let (dir, persistent) = profile_dir();
+    if !persistent {
+        return;
+    }
+    let target = match std::fs::read_link(dir.join("SingletonLock")) {
+        Ok(t) => t.to_string_lossy().into_owned(),
+        Err(_) => return,
+    };
+    let Some(pid) = stale_lock_pid(&target) else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    let cmdline = match std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+        Ok(c) => c.replace('\0', " "),
+        Err(_) => return, // もう居ない
+    };
+    if !(cmdline.contains("chrome") || cmdline.contains("brave"))
+        || !cmdline_uses_profile(&cmdline, &dir, pid)
+    {
+        return;
+    }
+    eprintln!(
+        "[webfossil] 前回の Chrome がプロファイルを握ったまま残っていたので終わらせます（PID {pid}）"
+    );
+    let _ = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+    for _ in 0..20 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let _ = std::process::Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status();
+}
+
+/// SingletonLock のリンク先（"ホスト名-PID"）から PID を取り出す。
+fn stale_lock_pid(target: &str) -> Option<u32> {
+    target.rsplit('-').next()?.parse().ok()
+}
+
+/// そのプロセスの user-data-dir が、調べているプロファイルと同じか。
+/// 相対指定はプロセスの CWD 基準で解決して比べる。
+fn cmdline_uses_profile(cmdline: &str, dir: &std::path::Path, pid: u32) -> bool {
+    let Some(udd) = cmdline
+        .split_whitespace()
+        .find_map(|a| a.strip_prefix("--user-data-dir="))
+    else {
+        return false;
+    };
+    let udd_path = std::path::PathBuf::from(udd);
+    let resolved = if udd_path.is_absolute() {
+        udd_path
+    } else {
+        match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(cwd) => cwd.join(udd_path),
+            Err(_) => return false,
+        }
+    };
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(&resolved) == canon(dir)
+}
+
 /// headed で開くか。環境変数 WEBFOSSIL_CHROME_HEADED=1 のときだけ。
 ///
 /// --headless=new は通常の利用と見え方が違い、ボット確認を出されやすい。
@@ -4393,6 +4472,24 @@ mod tests {
         assert!(
             CANVAS_JS.contains("if (anc === target) break;"),
             "target で止める（それより上には刻まない）"
+        );
+    }
+
+    #[test]
+    fn round6_stale_lock_pid_parsing() {
+        // 第6ラウンド再現テスト（2026-12-25）: 再起動で残留した Chrome が
+        // プロファイルの SingletonLock を握ると描画が全面失敗する。起動時に
+        // 残留を片付けるため、ロック先（"ホスト名-PID"）から PID を確実に
+        // 取り出すこと。数値で終わらないものは対象外にする。
+        assert_eq!(stale_lock_pid("cachyos-mainpc-1017988"), Some(1017988));
+        assert_eq!(stale_lock_pid("host-42"), Some(42));
+        assert_eq!(stale_lock_pid("garbage"), None);
+        assert_eq!(stale_lock_pid("host-"), None);
+        assert_eq!(stale_lock_pid(""), None);
+        let svc = include_str!("service.rs");
+        assert!(
+            svc.contains("cdp::cleanup_stale_profile_chrome()"),
+            "起動時に残留 Chrome の片付けを呼ぶ"
         );
     }
 
