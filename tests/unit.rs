@@ -1660,3 +1660,34 @@ fn a_page_without_html_is_still_drawn_in_the_browser() {
     assert!(src.contains("if let Some(err) = refusal.take()"), "描けなければ元の拒否を返す");
     assert!(src.contains("Some(401 | 403 | 429 | 500 | 502 | 503 | 504)"), "取り直すのは拒否されたときだけ（5xx は Amazon の実測で追加）");
 }
+
+#[test]
+fn round4_flattened_shadow_content_survives_prepare() {
+    // 第4ラウンド検証（2026-12-24）: shadow DOM を light DOM へ焼き付けた
+    // 後の形（ホストに gy-sh の目印＋書き換え済み style＋中身）を
+    // sanitize::prepare に通しても、本文と style が残ること。
+    let html = concat!(
+        r#"<html><body>"#,
+        r#"<x-card class="gy-sh" data-gy-shadow="x-card">"#,
+        r#"<style>x-card.gy-sh .shadow-title{color:rgb(0,0,200)}</style>"#,
+        r#"<div class="shadow-title">SHADOW_TITLE_TEXT</div>"#,
+        r#"<p class="shadow-body">SHADOW_BODY_TEXT</p>"#,
+        r#"</x-card>"#,
+        r#"</body></html>"#
+    );
+    let base = Url::parse("https://example.com/").unwrap();
+    let p = sanitize::prepare(html, &base).expect("prepare");
+    let text = p.doc.text_contents();
+    assert!(text.contains("SHADOW_TITLE_TEXT"), "shadow の本文が prepare で落ちた");
+    assert!(text.contains("SHADOW_BODY_TEXT"), "shadow の本文が prepare で落ちた");
+    let styles: Vec<String> = p
+        .doc
+        .select("style")
+        .expect("style")
+        .map(|s| s.text_contents())
+        .collect();
+    assert!(
+        styles.iter().any(|s| s.contains("shadow-title")),
+        "書き換え済みの shadow style が prepare で落ちた"
+    );
+}

@@ -2090,6 +2090,10 @@ fn take_dom(conn: &mut Spawned, session: &str, label: &str, fast: bool) -> Resul
     freeze_state_attributes(conn, session)?;
     let t_attr = t0.elapsed().as_millis() as u64;
     freeze_tabs(conn, session)?;
+    // 最前面（popover・モーダル）と shadow DOM は直列化だけでは残らない。
+    // タブと同じ区画の時間として計る。
+    freeze_top_layer(conn, session)?;
+    freeze_shadow_dom(conn, session)?;
     let t_tabs = t0.elapsed().as_millis() as u64;
     let html = conn.call(
         "Runtime.evaluate",
@@ -2155,7 +2159,10 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const view = window.innerHeight || 900;
   const body = document.body || document.documentElement;
-  const total = Math.min(body.scrollHeight || 0, 40000);
+  // 無限スクロール型は降りる途中で頁が伸びる。開始時の高さで打ち切ると
+  // 途中で追加された項目を取り切れない（実測: 12件中6件で停止）ので、
+  // 段ごとに現在の高さを測り直す。伸び止まれば従来どおり底で終わる。
+  let total = Math.min(body.scrollHeight || 0, 40000);
   const step = Math.round(view * 1.0);
   const t0 = performance.now();
   let y = 0;
@@ -2179,6 +2186,7 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
       });
       if (!pending) { break; }
     }
+    total = Math.min(body.scrollHeight || 0, 40000);
     if (performance.now() - t0 > 9000) { break; }
   }
   // 1 画面に収まる頁でも、固定ヘッダーの静止だけは見る（操作段の後に
@@ -2353,6 +2361,174 @@ fn freeze_tabs(conn: &mut Spawned, session: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn freeze_top_layer(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": TOPLAYER_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let n = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if n > 0 {
+        eprintln!("[webfossil] 開いている最前面の要素を {n} 件焼き付けました");
+    }
+    Ok(())
+}
+
+/// 開いている popover は :popover-open の間しか表示されず、モーダル dialog は
+/// top layer に置かれる。どちらも属性だけ写した保存物では UA 規則
+/// （[popover]:not(:popover-open) は display:none 等）で見えなくなる。
+/// 引き取りの時点で開いているものだけ、今の計算済みの位置と表示を
+/// インラインへ焼き付けて通常の要素に戻す。閉じているものは触らない。
+const TOPLAYER_JS: &str = r##"(() => {
+  let n = 0;
+  const bake = (el, props) => {
+    const cs = getComputedStyle(el);
+    for (const p of props) {
+      const v = cs.getPropertyValue(p);
+      if (v) { try { el.style.setProperty(p, v, "important"); } catch (e) {} }
+    }
+  };
+  // 右と下は焼かない。絶対配置の計算値は表示域基準の長さに化けるため、
+  // 両側を焼くと保存物の表示域で箱が潰れる（実測: popover が 24x24 に圧縮）。
+  // 左上と margin（中央寄せの auto 含む）だけで元の置き場所は再現できる。
+  const PLACE = ["display", "position", "top", "left", "margin"];
+  let pops = [];
+  try { pops = Array.from(document.querySelectorAll(":popover-open")); } catch (e) {}
+  for (const el of pops) {
+    bake(el, PLACE);
+    el.removeAttribute("popover");
+    el.setAttribute("data-gy-popover", "open");
+    n++;
+  }
+  let dlgs = [];
+  try { dlgs = Array.from(document.querySelectorAll("dialog:modal")); } catch (e) {}
+  for (const el of dlgs) {
+    bake(el, PLACE.concat(["max-width", "max-height"]));
+    el.setAttribute("data-gy-modal", "1");
+    n++;
+  }
+  return n;
+})()"##;
+
+fn freeze_shadow_dom(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": SHADOW_DOM_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let n = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if n > 0 {
+        eprintln!("[webfossil] shadow DOM の中身を {n} 件焼き付けました");
+    }
+    Ok(())
+}
+
+/// Web Components の open な shadow root の中身は outerHTML に含まれず、
+/// そのまま引き取ると本文ごと消える（実測: 第4ラウンドのフィクスチャで
+/// shadow 内テキストが全欠落）。引き取りの最後に、shadow の中身を
+/// light DOM へ移して焼き付ける。slot は差し込まれたノードの複製で置き、
+/// shadow 内 CSS は :host / ::slotted をホスト基準へ書き換え、素の
+/// セレクタはホストの子孫へ届く範囲に絞る（頁全体への漏れ出し防止）。
+/// closed な shadow root はブラウザから読めないので対象外。
+/// 1ホスト分の上限と合計の上限を設け、巨大な頁では途中から従来動作に戻す。
+const SHADOW_DOM_JS: &str = r##"(() => {
+  const MAX_HOSTS = 2000;
+  const MAX_ONE = 262144;
+  const MAX_TOTAL = 3000000;
+  let flattened = 0;
+  let total = 0;
+  const scopeCss = (css, tag) => {
+    const scope = tag + ".gy-sh";
+    let out = css
+      .replace(/:host-context\(\s*([^)]+)\)/g, "$1 " + scope)
+      .replace(/:host\(\s*([^)]+)\)/g, scope + "$1")
+      .replace(/:host(?![\w(-])/g, scope)
+      .replace(/::slotted\(\s*([^)]+)\)/g, scope + " > $1");
+    // 素のセレクタをホストの子孫へ絞る。規則の対応が取れない作りは触らない。
+    const process = (text) => {
+      let res = "";
+      let i = 0;
+      while (i < text.length) {
+        const brace = text.indexOf("{", i);
+        if (brace === -1) { res += text.slice(i); break; }
+        const prelude = text.slice(i, brace).trim();
+        let depth = 1;
+        let j = brace + 1;
+        while (j < text.length && depth > 0) {
+          if (text[j] === "{") { depth++; } else if (text[j] === "}") { depth--; }
+          j++;
+        }
+        if (depth !== 0) { return text; }
+        const body = text.slice(brace + 1, j - 1);
+        if (/^@(media|supports|layer|container)\b/.test(prelude)) {
+          res += prelude + "{" + process(body) + "}";
+        } else if (prelude.startsWith("@") || prelude === "") {
+          res += prelude + "{" + body + "}";
+        } else {
+          const sels = prelude.split(",").map((s) => {
+            const t = s.trim();
+            if (!t) { return t; }
+            if (t.includes(scope)) { return t; }
+            if (t === ":root" || t === "html" || t === "body") { return scope; }
+            return scope + " " + t;
+          });
+          res += sels.join(",") + "{" + body + "}";
+        }
+        i = j;
+      }
+      return res;
+    };
+    try { return process(out); } catch (e) { return out; }
+  };
+  const flattenHost = (host) => {
+    const root = host.shadowRoot;
+    if (!root) { return false; }
+    const html = root.innerHTML || "";
+    if (html.length > MAX_ONE) { return false; }
+    const tag = host.tagName.toLowerCase();
+    for (const slot of Array.from(root.querySelectorAll("slot"))) {
+      let assigned = [];
+      try { assigned = slot.assignedNodes ? slot.assignedNodes({ flatten: true }) : []; } catch (e) {}
+      const nodes = assigned.length ? assigned : Array.from(slot.childNodes);
+      const frag = document.createDocumentFragment();
+      for (const nd of nodes) { frag.appendChild(nd.cloneNode(true)); }
+      slot.replaceWith(frag);
+    }
+    for (const st of Array.from(root.querySelectorAll("style"))) {
+      if ((st.textContent || "").length <= 102400) {
+        st.textContent = scopeCss(st.textContent || "", tag);
+      }
+    }
+    host.classList.add("gy-sh");
+    host.setAttribute("data-gy-shadow", tag);
+    const frag = document.createDocumentFragment();
+    while (root.firstChild) { frag.appendChild(root.firstChild); }
+    host.replaceChildren();
+    host.appendChild(frag);
+    total += html.length;
+    return true;
+  };
+  for (let pass = 0; pass < 6 && flattened < MAX_HOSTS && total <= MAX_TOTAL; pass++) {
+    let found = false;
+    for (const el of Array.from(document.querySelectorAll("*"))) {
+      if (flattened >= MAX_HOSTS || total > MAX_TOTAL) { break; }
+      if (el.shadowRoot && !el.hasAttribute("data-gy-shadow")) {
+        try { if (flattenHost(el)) { flattened++; found = true; } } catch (e) {}
+      }
+    }
+    if (!found) { break; }
+  }
+  return flattened;
+})()"##;
 
 /// role=tab の束を最大 3 組まで見て、押すと中身が入れ替わるものを
 /// data-gy-tabstore の器へ退避し、置き場所に data-gy-tabhost を付ける。
@@ -2743,7 +2919,31 @@ const CANVAS_JS: &str = r##"(() => {
     if (performance.now() - t0 > 3000) break;
     const w = cv.offsetWidth;
     const h = cv.offsetHeight;
-    if (w < 400 || h < 300) continue;
+    if (w < 400 || h < 300) {
+      // 小さい canvas は大きな絵の置き場所取りをせず、その場で img に
+      // 置き換えて残す。この段を通らないと消毒で canvas ごと落ち、
+      // 図表のような中身が丸ごと消える（実測: 300x150 の canvas が欠落）。
+      // 極小（飾り・追跡用）は従来どおり素通りする。
+      if (w >= 8 && h >= 8 && cv.parentNode && cv.width >= 1 && cv.height >= 1) {
+        const url = bake(cv, 0, 0, cv.width, cv.height);
+        if (url) {
+          const im = document.createElement("img");
+          im.setAttribute("data-gy-canvas", "1");
+          im.setAttribute("alt", cv.getAttribute("aria-label") || "");
+          im.setAttribute("loading", "eager");
+          im.setAttribute("decoding", "sync");
+          for (const at of ["class", "style", "title"]) {
+            const v = cv.getAttribute(at);
+            if (v) { im.setAttribute(at, v); }
+          }
+          im.setAttribute("width", String(cv.width));
+          im.setAttribute("height", String(cv.height));
+          im.src = url;
+          try { cv.replaceWith(im); n++; } catch (e) {}
+        }
+      }
+      continue;
+    }
     if (!cv.parentNode) continue;
     const cr = cv.getBoundingClientRect();
     const sx = cv.width / Math.max(1, w);
@@ -4114,6 +4314,101 @@ mod tests {
         assert!(
             STATE_ATTR_JS.contains("判定できなかった属性は保持側に倒す"),
             "予算切れ時は未判定の属性を保持する分岐がある"
+        );
+    }
+
+    #[test]
+    fn round4_shadow_dom_is_flattened_before_capture() {
+        // 第4ラウンド再現テスト（2026-12-24）: Web Components の open な
+        // shadow root の中身は outerHTML に含まれないため、現行の引き取りでは
+        // 本文ごと消える（実測: フィクスチャの shadow 内テキスト3件が全て欠落）。
+        // 引き取りの最後に shadow の中身を light DOM へ焼き付けること。
+        let src = include_str!("cdp.rs");
+        assert!(
+            src.contains("freeze_shadow_dom(conn, session)?;"),
+            "引き取りで shadow DOM を焼き付ける"
+        );
+        assert!(
+            SHADOW_DOM_JS.contains("shadowRoot"),
+            "open な shadow root を対象にする"
+        );
+        assert!(
+            SHADOW_DOM_JS.contains("assignedNodes"),
+            "slot へ差し込まれた light DOM は複製で置く"
+        );
+        assert!(
+            SHADOW_DOM_JS.contains(":host"),
+            "shadow 内 CSS の :host を書き換える"
+        );
+        assert!(
+            SHADOW_DOM_JS.contains("gy-sh"),
+            "書き換えた規則の届く範囲をホストへ絞る目印を付ける"
+        );
+        assert!(
+            SHADOW_DOM_JS.contains("data-gy-shadow"),
+            "焼き付けたホストに目印を残す"
+        );
+        // 焼き付けはタブ凍結の後（最後の段）で、HTML 直列化より前にあること。
+        let tabs_call = src.find("freeze_tabs(conn, session)?;").unwrap();
+        let shadow_call = src.find("freeze_shadow_dom(conn, session)?;").unwrap();
+        assert!(tabs_call < shadow_call, "shadow の焼き付けはタブ凍結の後");
+    }
+
+    #[test]
+    fn round4_small_canvas_is_replaced_in_place() {
+        // 第4ラウンド再現テスト（2026-12-24）: 現行の焼き付けは
+        // 400x300 未満の canvas を素通りし、消毒で canvas タグごと落ちるため
+        // 小さな図表が丸ごと消える（実測: 300x150 の canvas が欠落）。
+        // 小さい canvas はその場で img に置き換えて残すこと。
+        assert!(
+            CANVAS_JS.contains("replaceWith"),
+            "小さい canvas はその場で img に置き換える"
+        );
+        assert!(
+            CANVAS_JS.contains("w >= 8 && h >= 8"),
+            "極小の飾り canvas は対象外のままにする"
+        );
+    }
+
+    #[test]
+    fn round4_reveal_lazy_follows_growing_pages() {
+        // 第4ラウンド再現テスト（2026-12-24）: 無限スクロール型の頁は
+        // 降りる途中で scrollHeight が伸びる。現行は開始時の高さで打ち切る
+        // ため、途中で追加された項目を取り切れない（実測: 12件中6件で停止）。
+        // 降りながら現在の高さを測り直すこと。
+        assert!(
+            REVEAL_LAZY_JS.contains("let total"),
+            "頁の高さは変数で持つ"
+        );
+        assert!(
+            REVEAL_LAZY_JS.matches("Math.min(body.scrollHeight").count() >= 2,
+            "降りる途中で頁の高さを測り直す"
+        );
+    }
+
+    #[test]
+    fn round4_open_popovers_and_modal_dialogs_are_baked() {
+        // 第4ラウンド再現テスト（2026-12-24）: 開いた popover は
+        // :popover-open の間だけ表示されるため、属性だけ写した保存物では
+        // UA 規則で display:none になり中身が見えない（実測: 0x0 で不可視）。
+        // モーダル dialog も top layer の位置を失う。引き取り時に、
+        // 開いている最前面要素の見た目をその場の値で焼き付けること。
+        let src = include_str!("cdp.rs");
+        assert!(
+            src.contains("freeze_top_layer(conn, session)?;"),
+            "引き取りで最前面要素を焼き付ける"
+        );
+        assert!(
+            TOPLAYER_JS.contains(":popover-open"),
+            "開いている popover を対象にする"
+        );
+        assert!(
+            TOPLAYER_JS.contains("removeAttribute(\"popover\")"),
+            "popover 属性を外して UA の非表示規則から逃がす"
+        );
+        assert!(
+            TOPLAYER_JS.contains("dialog:modal"),
+            "モーダル dialog も対象にする"
         );
     }
 
