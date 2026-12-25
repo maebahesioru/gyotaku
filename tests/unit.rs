@@ -168,7 +168,7 @@ fn prepare_prunes_contentless_fixed_overlays() {
 #[test]
 fn prepare_prunes_empty_skeleton_boxes() {
     let base = Url::parse("https://example.com/").unwrap();
-    let html = r#"<!doctype html><html><body><div class="animate-pulse"><div class="x-skeleton block h-4"></div><div class="shimmer h-2"></div></div><div class="keep"><p>本文</p></div><div class="x-skeleton"><img src="/a.png" alt="骨組み内の画像"></div><p id="tail">末尾</p></body></html>"#;
+    let html = r#"<!doctype html><html><body><div class="animate-pulse"><div class="x-skeleton block h-4"></div><div class="shimmer h-2"></div></div><div class="keep"><p>本文</p></div><div class="x-skeleton"><img src="/a.png" alt="骨組み内の画像"></div><div class="w-120 h-120 rounded-circle shadow-loader"></div><div class="loader-note"><p>読み込み案内</p></div><p id="tail">末尾</p></body></html>"#;
     let p = sanitize::prepare(html, &base).unwrap();
     let mut buf: Vec<u8> = Vec::new();
     for child in p.doc.children() {
@@ -179,6 +179,8 @@ fn prepare_prunes_empty_skeleton_boxes() {
     assert!(!out.contains("shimmer"), "empty shimmer survived: {out}");
     assert!(out.contains("class=\"keep\""), "content box was pruned: {out}");
     assert!(out.contains("骨組み内の画像"), "skeleton holding an image was pruned: {out}");
+    assert!(!out.contains("shadow-loader"), "empty loader survived: {out}");
+    assert!(out.contains("読み込み案内"), "loader-class box with text was pruned: {out}");
     assert!(out.contains("末尾"));
 }
 
@@ -682,6 +684,15 @@ fn range_header_parses_single_ranges() {
 /// **中**に無ければならない。層の外に置くと、サイト側の Tailwind preflight（層の中）に
 /// 勝ってしまい、w-full + px-6 のような border-box 前提のレイアウトが padding の分だけ
 /// 膨らんで右端が切れる（実測: X のポスト魚拓でサイドバーが right=1408 まで伸びた）。
+#[test]
+fn archive_footer_is_fixed_to_viewport_bottom() {
+    let css = webfossil::templates::CSS;
+    assert!(
+        css.contains(".g-foot{position:fixed;left:0;right:0;bottom:0"),
+        "魚拓頁の脚注が画面下端固定になっていない"
+    );
+}
+
 #[test]
 fn content_box_reset_lives_inside_chrome_layer() {
     let css = webfossil::templates::CSS;

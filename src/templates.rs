@@ -104,6 +104,10 @@ html body .g-page{max-width:none !important;width:auto !important;min-width:0 !i
 .g-content td:not(.g-page *),.g-content th:not(.g-page *){border:1px solid var(--line);padding:6px}
 .g-text{max-width:none;margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:15px;background:none;border:none;padding:0}
 .g-foot{max-width:none;margin:0;padding:14px 20px 40px;background:#0d0c0a;border-top:1px solid var(--line);color:#6f6759;font-size:10px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+/* 魚拓頁の脚注は画面下端へ固定する。本文が割合チェーン等で外枠の流れに
+   乗らない頁では、流れに置いた脚注が本文の途中に浮いて黒い帯に見える
+   （実測: spiegel.de、bsky.app）。固定すれば全頁で閲覧バーの位置になる。 */
+.g-foot{position:fixed;left:0;right:0;bottom:0;z-index:2147483000;padding:8px 20px}
 .g-search{margin:0 0 8px}
 .g-count{color:var(--dim);font-size:12px;letter-spacing:.08em;margin:0 0 10px}
 .g-hit{border-bottom:1px solid var(--line);padding:14px 0}

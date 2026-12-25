@@ -21,7 +21,9 @@ use std::sync::OnceLock;
 const DROP_TAGS: &str = "noscript, iframe, frame, frameset, object, embed, applet, template, math, canvas, foreignobject";
 
 /// 中身が空のまま残る「読み込み中の骨組み」を class 名から見分ける手掛かり。
-const PLACEHOLDER_HINTS: [&str; 5] = ["skeleton", "shimmer", "animate-pulse", "placeholder", "spinner"];
+const PLACEHOLDER_HINTS: [&str; 6] = [
+    "skeleton", "shimmer", "animate-pulse", "placeholder", "spinner", "loader",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
