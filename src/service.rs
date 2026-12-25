@@ -444,12 +444,29 @@ pub async fn create_archive(
             token: String::new(),
         });
     }
-    let _slot = state
-        .create_sem
-        .acquire()
-        .await
-        .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
-    create_archive_body(state, &url, mode, quick).await
+    // 実作業は裏のタスクへ渡して結果だけを待つ。公開経由の応答上限
+    // （約125秒）を超える作成では接続が先に切れるが、呼び出し側の
+    // future が落ちてもタスクは最後まで走り、魚拓は残る（実測:
+    // 第8ラウンドで Yahoo ニュースと Wikipedia の作成が、応答の
+    // 切断と同時に消えた）。切断された相手へ応答は返せないが、
+    // 完成した魚拓は検索や同じ URL の作成から辿れる。
+    // 同時実行枠もタスク側で確保する。
+    let st = state.clone();
+    let url_owned = url.clone();
+    let mode_owned = mode.to_string();
+    let joined = tokio::spawn(async move {
+        let _slot = st
+            .create_sem
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
+        create_archive_body(&st, &url_owned, &mode_owned, quick).await
+    })
+    .await;
+    match joined {
+        Ok(out) => out,
+        Err(e) => Err(anyhow!("作成タスクが異常終了しました: {e}")),
+    }
 }
 
 /// 作成の実作業（同時実行枠は呼び出し側が確保済み）。
@@ -1164,6 +1181,13 @@ async fn render_document(
     // 描画段で押し込みまで済ませているなら、操作段は丸ごと飛ばす。
     // 速さ優先では、押す段そのものを丸ごと省く（押した先の見た目は落ちる）。
     let skip_capture = quick || (interacted_in_render && !controls_only);
+    // 先読みした Chrome がまだ手元に残っていると、それが永続プロファイルの
+    // 門番を握ったままになり、操作段が Chrome を開けず門番待ちで諦める
+    // （第8ラウンドで特定: 描画に倒れなかった頁ほど操作段が常に失敗し、
+    // 遅延読み込み分を取り切れていなかった）。描画段が使わなかった分は
+    // ここで温め枠へ返し、操作段が使えるようにする。使われていれば
+    // None なので何も起きない。
+    drop(pre);
     if cdp::needs_interaction(&best) && !interaction_is_pointless(&reason, &best) && !skip_capture {
         let reason = reason.as_str();
         let t = std::time::Instant::now();

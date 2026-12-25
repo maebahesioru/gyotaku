@@ -618,15 +618,22 @@ pub fn img_counts(dom: &str) -> (usize, usize) {
 
 /// Chrome を CDP で操作し、スクロールとクリックを済ませた DOM を返す。
 pub async fn capture(url: &str, settle_ms: u64) -> Result<String> {
-    capture_in_chrome(url, settle_ms, true, false, "操作込みキャプチャ").await
+    capture_in_chrome(url, settle_ms, true, false, "操作込みキャプチャ", Duration::from_secs(150)).await
 }
+
+/// 操作段の取り直しは本命ではない（素の描画結果という受け皿がある）ので、
+/// 門番が埋まっていたら長くは待たない。第8ラウンドの実測では、別の作成が
+/// 門番を握っているあいだ操作段が上限 150 秒を待ち切って諦め、作成全体が
+/// 公開経由の応答上限を超えた。短く諦めて描画結果で保存するほうが、
+/// 魚拓の完成が速く、欠けるのも操作で増える分だけに留まる。
+const RECAPTURE_GATE_BUDGET: Duration = Duration::from_secs(20);
 
 /// 描画段が既に「落ち着くまで」見ている頁むけの操作込みキャプチャ。
 ///
 /// 同じ下限をもう一度払うと待ちが二重になる（実測: X で 20 秒を二度払い、
 /// 取得全体が 69 秒）。新しい Chrome で読み直すぶんだけは見るが、下限を下げる。
 pub async fn capture_settled(url: &str, settle_ms: u64) -> Result<String> {
-    capture_in_chrome(url, settle_ms, true, true, "操作込みキャプチャ").await
+    capture_in_chrome(url, settle_ms, true, true, "操作込みキャプチャ", RECAPTURE_GATE_BUDGET).await
 }
 
 /// 動画の操作バーを出すだけの軽量キャプチャ。
@@ -634,7 +641,7 @@ pub async fn capture_settled(url: &str, settle_ms: u64) -> Result<String> {
 /// スクロール・クリック・「取得中」の待ちをすべて飛ばす。装飾用の動画しか
 /// 操作対象が無い頁（github の HeroSequence など）で操作段が 49 秒空振りしたため。
 pub async fn capture_controls_only(url: &str, settle_ms: u64) -> Result<String> {
-    capture_in_chrome(url, settle_ms, false, false, "軽量キャプチャ").await
+    capture_in_chrome(url, settle_ms, false, false, "軽量キャプチャ", RECAPTURE_GATE_BUDGET).await
 }
 
 /// 取得のための Chrome を用意し、操作まで済ませて DOM を返す共通部分。
@@ -644,13 +651,14 @@ async fn capture_in_chrome(
     full: bool,
     settled: bool,
     what: &str,
+    gate_budget: Duration,
 ) -> Result<String> {
     let chrome = chrome_path().ok_or_else(|| anyhow!("Chrome が見つかりません"))?;
     // spawn_blocking には task_local が渡らない。ここで読んで引数にする。
     let fast = fast_mode();
     let url_owned = url.to_string();
     let joined = tokio::task::spawn_blocking(move || {
-        let (eng, session) = open_engine(&chrome, &url_owned)?;
+        let (eng, session) = open_engine_within(&chrome, &url_owned, gate_budget)?;
         capture_blocking(eng, &session, &url_owned, settle_ms, full, settled, fast)
     })
     .await;
@@ -966,6 +974,12 @@ impl Engine {
 
 /// 新しい Chrome を1本立てる。
 fn start_engine(chrome: &std::path::Path) -> Result<Engine> {
+    start_engine_within(chrome, Duration::from_secs(150))
+}
+
+/// `start_engine` の待ち上限つき版。門番が埋まっているとき、呼び出し側が
+/// 許せる時間だけ待つ。
+fn start_engine_within(chrome: &std::path::Path, budget: Duration) -> Result<Engine> {
     let (dir, persistent) = profile_dir();
     std::fs::create_dir_all(&dir).context("作業ディレクトリを作れませんでした")?;
     if !persistent {
@@ -984,7 +998,7 @@ fn start_engine(chrome: &std::path::Path) -> Result<Engine> {
     // 永続プロファイルは同時に 1 本だけ。門番が埋まっている間は、使っている
     // Chrome が温め枠に戻るのを待つ（戻ればそれを使い回す）。上限は、掃除役が
     // 放置された温めを畳むまでの時間（90 秒）より少し長く取る。
-    let deadline = Instant::now() + Duration::from_secs(150);
+    let deadline = Instant::now() + budget;
     loop {
         if let Some(w) = warm_take() {
             eprintln!("[webfossil] 温めていた Chrome をそのまま使い回しました");
@@ -1018,6 +1032,15 @@ fn start_engine(chrome: &std::path::Path) -> Result<Engine> {
 /// 前回の取得が残した Chrome があればそれを使い回す（起動の 0.4〜0.6 秒が消える）。
 /// 温めが無い・壊れていたときだけ、新しく起動する。
 fn open_engine(chrome: &std::path::Path, url: &str) -> Result<(Engine, String)> {
+    open_engine_within(chrome, url, Duration::from_secs(150))
+}
+
+/// `open_engine` の待ち上限つき版（上限は門番待ちにだけ効く）。
+fn open_engine_within(
+    chrome: &std::path::Path,
+    url: &str,
+    budget: Duration,
+) -> Result<(Engine, String)> {
     if let Some(w) = warm_take() {
         let mut eng = Engine {
             conn: w.conn,
@@ -1035,7 +1058,7 @@ fn open_engine(chrome: &std::path::Path, url: &str) -> Result<(Engine, String)> 
             }
         }
     }
-    let mut eng = start_engine(chrome)?;
+    let mut eng = start_engine_within(chrome, budget)?;
     match eng.begin(url) {
         Ok(session) => Ok((eng, session)),
         Err(e) => {

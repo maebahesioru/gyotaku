@@ -177,9 +177,20 @@ fn youtube_watch_url(video_id: &str) -> Option<Url> {
 /// yt-dlp の場所。WEBFOSSIL_YTDLP で差し替えられる。
 fn binary() -> String {
     match std::env::var("WEBFOSSIL_YTDLP") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => "yt-dlp".to_string(),
+        Ok(v) if !v.trim().is_empty() => return v.trim().to_string(),
+        _ => {}
     }
+    // systemd のユーザーサービスなど、ログインシェルの PATH が効かない
+    // 起動環境では素の "yt-dlp" が見つからず、動画の取り出しが黙って
+    // 死ぬ（実測: 本番サービスで No such file or directory）。
+    // 置き場所の定番である ~/.local/bin を素の名前より先に見る。
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/yt-dlp");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "yt-dlp".to_string()
 }
 
 fn work_dir() -> PathBuf {
