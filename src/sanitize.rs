@@ -2577,6 +2577,27 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_body_classes_get_self_form() {
+        // 第15ラウンド（The Verge）: テーマ変数が body のクラス配下で定義される頁。
+        // ラッパー自身がそのクラスを引き継ぐので、自己形が無いと変数が全滅する。
+        let classes = vec!["_theme".to_string()];
+        assert_eq!(
+            super::scope_css_with_classes("._theme{--a: 1}", ".g-page", &classes),
+            ".g-page._theme, .g-page ._theme{--a: 1;}"
+        );
+        // ラッパーが持たないクラスは自己形を作らない（セレクタ倍増の抑制）。
+        assert_eq!(
+            super::scope_css_with_classes(".other{--a: 1}", ".g-page", &classes),
+            ".g-page .other{--a: 1}"
+        );
+        // 子孫セレクタでも先頭コンパウンドが body クラスなら自己形を併記する。
+        assert_eq!(
+            super::scope_css_with_classes("._theme .x{color: red}", ".g-page", &classes),
+            ".g-page._theme .x, .g-page ._theme .x{color: red;}"
+        );
+    }
+
+    #[test]
     fn non_root_selectors_stay_descendant() {
         assert_eq!(
             scope_css(":where(.a,.b){color: red}", ".g-page"),

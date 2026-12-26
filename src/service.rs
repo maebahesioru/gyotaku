@@ -852,8 +852,21 @@ async fn finish_capture(
         let ms_store = t_store.elapsed().as_millis() as u64;
         // CSS 本文は総量上限を超えても全て保存する（store_css が store_priority
         // で保存する）ので、ここで早期 break はしない。落ちた場合は必ず残す。
+        // 外部 CSS のスコープ化にも、ラッパーが引き継ぐ html/body のクラスを渡す。
+        // テーマ変数を body クラス配下で定義する頁（vanilla-extract 等）では、
+        // 自己形（.g-page.<class>）が無いと変数が全滅して文字組みが崩れる
+        // （第15ラウンド: The Verge で実測）。
+        let wrapper_classes: Vec<String> =
+            sanitize::prepare_hinted(parse_source, &final_url, &media_hint)
+                .map(|p| {
+                    document_class_attr(&p.doc)
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
         for (url, body, mime) in css_jobs {
-            if store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref())
+            if store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref(), &wrapper_classes)
                 .await
                 .is_none()
             {
@@ -1444,6 +1457,7 @@ async fn store_css(
     depth: usize,
     budget: &mut usize,
     cookies: Option<&[fetch::CookiePair]>,
+    classes: &[String],
 ) -> Option<String> {
     if *budget == 0 {
         return None;
@@ -1487,7 +1501,7 @@ async fn store_css(
                     let inner_refs = sanitize::css_references(&inner, &req.url);
                     let rewritten = sanitize::rewrite_css(&inner, &inner_refs, &BTreeMap::new());
                     // 深さ上限の CSS も .g-page 配下へ閉じ込める（外部 URL を残さない）
-                    let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
+                    let scoped = sanitize::scope_css_with_classes(&rewritten, GY_PAGE_SCOPE, classes);
                     if let Some(h) = sink
                         .store_priority(state, &req.url, scoped.as_bytes(), &inner_mime)
                         .await
@@ -1536,6 +1550,7 @@ async fn store_css(
             depth + 1,
             budget,
             cookies,
+            classes,
         ))
         .await;
         if let Some(h) = child {
@@ -1545,7 +1560,7 @@ async fn store_css(
     let rewritten = sanitize::rewrite_css(&text, &refs, &nested);
     // 外部 CSS もインライン style と同じくスコープ化して保存する。
     // これが無いと元サイトの body{...} や html{...} が魚拓ページの外枠まで効いてしまう。
-    let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
+    let scoped = sanitize::scope_css_with_classes(&rewritten, GY_PAGE_SCOPE, classes);
     // 本文は総量上限を超えても必ず保存する（第12ラウンド修正の要）。
     let stored = sink.store_priority(state, url, scoped.as_bytes(), mime).await;
     if stored.is_none() {
@@ -2745,6 +2760,7 @@ mod tests {
             1,
             &mut budget,
             None,
+            &[],
         )
         .await;
         assert!(h1.is_some(), "先行 CSS 本文が保存される");
@@ -2765,6 +2781,7 @@ mod tests {
             1,
             &mut budget,
             None,
+            &[],
         )
         .await;
         assert!(h2.is_some(), "最後尾の CSS 本文が上限超過でも保存される");
