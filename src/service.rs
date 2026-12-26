@@ -59,11 +59,11 @@ fn resource_concurrency() -> usize {
         .unwrap_or(RESOURCE_CONCURRENCY)
 }
 
-/// 作成の乱用対策の既定値。魚拓1件の作成は取得に10〜70秒かかり素材も大きいので、
-/// 無認証の作成経路は送信元ごとの上限が無いと簡単に食い潰される。
-/// いずれも環境変数で調整できる（0 は無制限。常設では既定値を使う）。
-pub const CREATE_RATE_HOURLY: usize = 5;
-pub const CREATE_RATE_DAILY: usize = 20;
+/// 作成レート上限の既定値。2026-12-27 に所有者の指示で撤廃し、既定は無制限（0）。
+/// 仕組み自体は残してあり、必要になれば環境変数
+/// WEBFOSSIL_CREATE_RATE_HOURLY／WEBFOSSIL_CREATE_RATE_DAILY で上限を戻せる（0 は無制限）。
+pub const CREATE_RATE_HOURLY: usize = 0;
+pub const CREATE_RATE_DAILY: usize = 0;
 /// 作成処理そのものの同時実行数。取得と描画が重いので小さく絞る。
 /// 永続プロファイルの Chrome は同時に 1 本しか使えないため、2 本並走すると
 /// 後発の描画・操作段が門番待ちの上限（150 秒）で諦められ、薄い魚拓が
@@ -2621,7 +2621,10 @@ pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_rewrites, document_class_attr, prefer, rate_decision};
+    use super::{
+        apply_rewrites, document_class_attr, prefer, rate_decision, CREATE_RATE_DAILY,
+        CREATE_RATE_HOURLY,
+    };
     use kuchiki::traits::TendrilSink;
     use reqwest::Url;
     use std::collections::BTreeMap;
@@ -2645,6 +2648,13 @@ mod tests {
         assert!(rate_decision(&twenty, now, 5, 20).is_err());
         // 0 は無制限。
         assert!(rate_decision(&twenty, now, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn create_rate_defaults_are_unlimited() {
+        // 2026-12-27 の所有者指示でレート制限は撤廃。既定値は無制限（0）。
+        assert_eq!(CREATE_RATE_HOURLY, 0);
+        assert_eq!(CREATE_RATE_DAILY, 0);
     }
 
     // 早期 navigate は「前回描いたホスト」でだけ効かせる。配線が外れると、
