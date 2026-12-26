@@ -1093,6 +1093,7 @@ async fn render_document(
                 || render::has_js_slider(source)
                 || render::has_shadow_components(source)
                 || render::has_client_filled_sections(source)
+                || render::has_placeholder_lazy_images(source)
                 || render::has_script_gated_content(source)));
     if want_render {
         // 次は素の HTML を待たずに読み始められるよう、このホストを覚えておく。

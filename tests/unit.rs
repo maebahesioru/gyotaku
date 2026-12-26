@@ -185,6 +185,74 @@ fn prepare_prunes_empty_skeleton_boxes() {
 }
 
 #[test]
+fn prepare_keeps_loaded_img_with_placeholder_class() {
+    // 第10ラウンド再現テスト: Dailymotion のサムネイル img は class に
+    // ImgLoader / imgPlaceholder を含み、実 src を持つ。has_rendered_content は
+    // 子しか見ないため葉の img が「空の骨組み」と誤判定され、親の器ごと
+    // 畳まれてサムネイルが全滅していた。実画像は骨組みではない。
+    let base = Url::parse("https://example.com/").unwrap();
+    let html = r#"<!doctype html><html><body><div class="card"><div class="ImgLoader__imgLoaderWrapper"><img class="ImgLoader__imgPlaceholder" src="https://cdn.example.com/thumb.jpg" alt="サムネイル"></div><p>タイトル</p></div><div class="x-skeleton"></div><p id="tail">末尾</p></body></html>"#;
+    let p = sanitize::prepare(html, &base).unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    for child in p.doc.children() {
+        child.serialize(&mut buf).unwrap();
+    }
+    let out = String::from_utf8_lossy(&buf).to_string();
+    assert!(out.contains("thumb.jpg"), "loaded img with placeholder class was pruned: {out}");
+    assert!(out.contains("imgLoaderWrapper"), "wrapper of a loaded img was pruned: {out}");
+    assert!(!out.contains("x-skeleton"), "empty skeleton survived: {out}");
+    assert!(out.contains("末尾"));
+}
+
+#[test]
+fn prepare_promotes_real_url_over_placeholder_src() {
+    // 第10ラウンド再現テスト: togetter 型。src は 1×1 の当て絵 p.gif で、
+    // 実画像の URL は data-s に載り、JS が差し替える。素の HTML のまま
+    // 保存すると差し替えが起きず全サムネイルが当て絵になる。当て絵の
+    // ときは data 属性の実 URL を採る。
+    let base = Url::parse("https://togetter.example.com/").unwrap();
+    let html = r#"<!doctype html><html><body><div class="card"><img class="lazy" data-s="https://img.example.com/real.jpg" src="https://static.example.com/p.gif" data-e="https://static.example.com/noimage200.png"><p>本文</p></div></body></html>"#;
+    let p = sanitize::prepare(html, &base).unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    for child in p.doc.children() {
+        child.serialize(&mut buf).unwrap();
+    }
+    let out = String::from_utf8_lossy(&buf).to_string();
+    assert!(
+        out.contains("src=\"https://img.example.com/real.jpg\""),
+        "real url in data-s was not promoted: {out}"
+    );
+    let imgs: Vec<&str> = p
+        .resources
+        .iter()
+        .filter(|r| r.kind == sanitize::ResourceKind::Image)
+        .map(|r| r.url.as_str())
+        .collect();
+    assert!(imgs.iter().any(|u| u.contains("real.jpg")), "{imgs:?}");
+}
+
+#[test]
+fn placeholder_lazy_images_trigger_render() {
+    // 第10ラウンド: 当て絵 src ＋ data 属性に実 URL という img が
+    // まとまってある頁は、描画段でサイト自身の JS に差し替えさせる。
+    let imgs: String = (0..4)
+        .map(|i| {
+            format!(
+                "<img class=\"lazy\" data-s=\"https://img.example.com/{i}.jpg\" src=\"https://static.example.com/p.gif\">"
+            )
+        })
+        .collect();
+    let html = format!(
+        "<!doctype html><html><head><script src=\"/app.js\"></script></head><body>{imgs}<p>{}</p></body></html>",
+        "本文".repeat(300)
+    );
+    assert!(webfossil::render::has_placeholder_lazy_images(&html));
+    // 当て絵でない通常の img だけの頁は対象にしない。
+    let plain = "<!doctype html><html><head><script src=\"/app.js\"></script></head><body><img src=\"https://img.example.com/a.jpg\"><img src=\"/b.png\"></body></html>";
+    assert!(!webfossil::render::has_placeholder_lazy_images(plain));
+}
+
+#[test]
 fn prepare_recovers_media_url_from_embedded_script() {
     let base = Url::parse("https://x.com/user/status/1").unwrap();
     let html = r#"<!doctype html><html><body><article><div class="player"><video poster="https://pbs.example.com/p.jpg" playsinline></video></div><video></video></article><script>{"video":"https:\/\/video.example.com\/amplify_video\/1\/vid\/avc1\/540x270\/low.mp4?tag=29","hd":"https:\/\/video.example.com\/amplify_video\/1\/vid\/avc1\/720x360\/high.mp4?tag=29"}</script></body></html>"#;

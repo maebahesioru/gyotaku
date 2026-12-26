@@ -141,6 +141,30 @@ fn is_close_glyph(text: &str) -> bool {
     t.chars().count() <= 2 && t.chars().all(|c| "×✕✖✗✘x".contains(c))
 }
 
+// 要素そのものが描画内容かどうか。has_rendered_content は子しか見ないため、
+// 葉の位置にあるメディア要素は「子が無い＝空」と誤判定される。実測:
+// Dailymotion のサムネイル img は class に ImgLoader / imgPlaceholder を含み、
+// 実 src を持つのに骨組み扱いで外れ、親の器ごと畳まれてサムネイルが全滅した
+// （第10ラウンド）。実 URL を持つメディア要素は骨組みではない。
+fn is_rendered_media(el: &ElementData) -> bool {
+    let name = el.name.local.to_string();
+    match name.as_str() {
+        "img" | "picture" => {
+            let attrs = el.attributes.borrow();
+            ["src", "srcset", "data-src", "data-original", "data-lazy-src"]
+                .iter()
+                .any(|a| {
+                    attrs
+                        .get(*a)
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false)
+                })
+        }
+        "video" | "audio" | "canvas" | "iframe" | "object" | "embed" | "svg" | "input" => true,
+        _ => false,
+    }
+}
+
 // 文字もメディアも持たない「骨組み」要素（スケルトンローダー等）を畳む。
 // JS が後から埋める前提の箱は魚拓では永久に空なので、残すと画面に灰色の帯が出る。
 fn prune_placeholder_boxes(doc: &NodeRef) {
@@ -163,6 +187,11 @@ fn prune_placeholder_boxes(doc: &NodeRef) {
         };
         if !hinted || has_rendered_content(&n) {
             continue;
+        }
+        if let Some(e) = n.as_element() {
+            if is_rendered_media(e) {
+                continue;
+            }
         }
         let parent = n.parent();
         n.detach();
@@ -662,6 +691,66 @@ fn join_srcset(pairs: &[(Url, String)]) -> String {
         .join(", ")
 }
 
+/// 当て絵（読み込み前に置かれる 1×1 や「画像なし」絵）の URL かどうか。
+/// ファイル名で見分ける。当て絵でない実画像を誤判定しないよう、名前が
+/// 当て絵らしいものだけを挙げる。
+fn is_placeholder_image_url(u: &Url) -> bool {
+    let seg = u
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        seg.as_str(),
+        "p.gif"
+            | "spacer.gif"
+            | "spacer.png"
+            | "blank.gif"
+            | "blank.png"
+            | "transparent.gif"
+            | "transparent.png"
+            | "placeholder.gif"
+            | "placeholder.png"
+            | "placeholder.jpg"
+            | "placeholder.jpeg"
+            | "1x1.gif"
+            | "1x1.png"
+            | "pixel.gif"
+            | "pixel.png"
+            | "clear.gif"
+            | "empty.gif"
+            | "empty.png"
+    ) || seg.starts_with("noimage")
+        || seg.starts_with("no-image")
+}
+
+/// img の data-* 属性の中から、当て絵でない実画像らしい URL を探す。
+/// 遅延読み込みの差し替え先は data-src 系の決まった名前とは限らない
+/// （実測: togetter は data-s / data-p）ので、名前でなく値で拾う。
+fn better_image_url(el: &ElementData, base: &Url) -> Option<Url> {
+    let attrs = el.attributes.borrow();
+    for (k, av) in attrs.map.iter() {
+        if !k.local.to_string().starts_with("data-") {
+            continue;
+        }
+        let v = av.value.trim();
+        if v.is_empty() {
+            continue;
+        }
+        // 相対パスや ID 等の文字列を URL と誤認しないよう、絶対 URL の
+        // 形をしている値だけを候補にする。
+        if !(v.starts_with("https://") || v.starts_with("http://") || v.starts_with("//")) {
+            continue;
+        }
+        if let Some(u) = absolutize(base, v) {
+            if !is_placeholder_image_url(&u) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
 fn handle_img(el: &ElementData, base: &Url, queue: &mut Queue) {
     let srcset_raw = el
         .attributes
@@ -710,6 +799,22 @@ fn handle_img(el: &ElementData, base: &Url, queue: &mut Queue) {
         })
         .and_then(|c| absolutize(base, &c))
         .or_else(|| srcset.first().map(|(u, _)| u.clone()));
+    // src が当て絵（1×1 の p.gif 等）で、実画像の URL が他の data-* 属性に
+    // 載っている頁がある（実測: togetter。src は s.tgstc.com の p.gif、
+    // 実画像は data-s / data-p にあり JS が差し替える。素の HTML で保存すると
+    // 差し替えが起きず、全サムネイルが当て絵のまま空白になる。第10ラウンド）。
+    // 当て絵と判定したら、属性の中から当て絵でない URL を探してそちらを採る。
+    let candidate = match candidate {
+        Some(u) if is_placeholder_image_url(&u) => better_image_url(el, base)
+            .or_else(|| {
+                srcset
+                    .iter()
+                    .find(|(su, _)| !is_placeholder_image_url(su))
+                    .map(|(su, _)| su.clone())
+            })
+            .or(Some(u)),
+        other => other,
+    };
     clean_attributes(el);
     set_attr(el, "loading", "lazy");
     set_attr(el, "decoding", "async");

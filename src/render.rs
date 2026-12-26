@@ -212,6 +212,102 @@ pub fn has_client_filled_sections(html: &str) -> bool {
     html.matches("<!---->").count() >= 20
 }
 
+/// タグ文字列から属性値を取り出す（引用符つきの値のみ）。
+fn tag_attr_value(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let bytes = tag.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = tag[pos..].find(&needle) {
+        let at = pos + rel;
+        // data-src 等の後半に一致した場合は属性名そのものではない。
+        if at > 0 && (bytes[at - 1] == b' ' || bytes[at - 1] == b'\t' || bytes[at - 1] == b'\n') {
+            let q = at + needle.len();
+            if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                let quote = bytes[q] as char;
+                let start = q + 1;
+                if let Some(end_rel) = tag[start..].find(quote) {
+                    return Some(tag[start..start + end_rel].to_string());
+                }
+            }
+            return None;
+        }
+        pos = at + needle.len();
+    }
+    None
+}
+
+/// src の値が当て絵（1×1 や「画像なし」絵）らしいかどうか。
+fn is_placeholder_src(src: &str) -> bool {
+    let path = src.split(['?', '#']).next().unwrap_or("");
+    let seg = path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        seg.as_str(),
+        "p.gif"
+            | "spacer.gif"
+            | "spacer.png"
+            | "blank.gif"
+            | "blank.png"
+            | "transparent.gif"
+            | "transparent.png"
+            | "placeholder.gif"
+            | "placeholder.png"
+            | "placeholder.jpg"
+            | "placeholder.jpeg"
+            | "1x1.gif"
+            | "1x1.png"
+            | "pixel.gif"
+            | "pixel.png"
+            | "clear.gif"
+            | "empty.gif"
+            | "empty.png"
+    ) || seg.starts_with("noimage")
+        || seg.starts_with("no-image")
+}
+
+/// 遅延読み込みの当て絵だけが src に入り、実画像は data 属性から JS が
+/// 差し替える頁かどうか。
+///
+/// SSR で本文が厚い頁は他のマーカーをすり抜けるが、サムネイルが全部
+/// 当て絵のまま保存されると画像が全滅する（実測: togetter。src は
+/// s.tgstc.com の p.gif、実画像は data-s / data-p にあり、サイト自身の
+/// JS が画面に入ったものから差し替える。第10ラウンド）。描画段へ回せば
+/// 差し替えが起きた状態で保存できる。当て絵 src ＋ data 属性に絶対 URL
+/// という img がまとまってある頁だけを対象にする。
+pub fn has_placeholder_lazy_images(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    let mut hits = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<img") {
+        let start = pos + rel;
+        let end = lower[start..]
+            .find('>')
+            .map(|e| start + e)
+            .unwrap_or(lower.len());
+        let tag = &lower[start..end];
+        pos = end;
+        let Some(src) = tag_attr_value(tag, "src") else {
+            continue;
+        };
+        if !is_placeholder_src(&src) {
+            continue;
+        }
+        if tag.contains("data-") && (tag.contains("https://") || tag.contains("http://")) {
+            hits += 1;
+            if hits >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 本文の大きな部分が、スクリプトで出し入れされる初期非表示の器に
 /// 入っている頁かどうか。
 ///

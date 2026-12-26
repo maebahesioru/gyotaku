@@ -2187,6 +2187,7 @@ fn take_dom(conn: &mut Spawned, session: &str, label: &str, fast: bool) -> Resul
     let t_frame = t0.elapsed().as_millis() as u64;
     freeze_thumbnails(conn, session)?;
     let t_thumb = t0.elapsed().as_millis() as u64;
+    freeze_faded_images(conn, session)?;
     freeze_runtime_css(conn, session)?;
     let t_css = t0.elapsed().as_millis() as u64;
     freeze_state_attributes(conn, session)?;
@@ -2281,7 +2282,12 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
       // 全画像を待つと、行き先の見えていない絵のために毎段 180ms を払う。
       const limit = window.scrollY + view * 2;
       const pending = Array.from(document.images).some((im) => {
-        if (im.complete) { return false; }
+        // src も srcset も無い絵は、サイトの JS がまだ URL を割り当てていない
+        // （実測: Unsplash。スクロールで画面に入ってから React が割り当てる。
+        // complete は真になるので、従来の「読み込み中」判定では素通りし、
+        // 割り当て前の空の img が大量に残った。第10ラウンド）。
+        const unassigned = !im.getAttribute('src') && !im.getAttribute('srcset');
+        if (im.complete && !unassigned) { return false; }
         const r = im.getBoundingClientRect();
         if (r.width < 8) { return false; }
         return r.top + window.scrollY < limit;
@@ -3358,6 +3364,49 @@ fn freeze_iframe_frames(conn: &mut Spawned, session: &str) -> Result<()> {
     }
     if done > 0 {
         eprintln!("[webfossil] 埋め込み枠を {} 件写し取りました", done);
+    }
+    Ok(())
+}
+
+/// 読み込み完了したのに opacity: 0 のまま凍っている画像を可視化する。
+///
+/// タイル地図や遅延フェードインのライブラリは、画像の読み込み完了後に
+/// JS（requestAnimationFrame 等）で opacity を 0→1 へ倒して表示する。
+/// 取得用ブラウザではその一手が回らないまま直列化されることがあり、
+/// 素材も位置も揃っているのに透明なタイルだけが残る（実測:
+/// OpenStreetMap の Leaflet タイル。全タイルが leaflet-tile-loaded で
+/// 読み込み済みなのに style の opacity: 0 のまま保存され、地図が
+/// ほぼ空白になった。第10ラウンド）。読み込み済み（naturalWidth > 0）で
+/// インラインの opacity が "0" の img に限り、遷移の終わった姿として
+/// opacity を外す。読み込みに失敗した画像や、class 側で隠されている
+/// 画像は対象にしない。
+const FADED_IMG_JS: &str = r##"(() => {
+  let settled = 0;
+  for (const im of Array.from(document.images)) {
+    try {
+      if (!im.complete || im.naturalWidth === 0) { continue; }
+      if (im.style && im.style.opacity === '0') {
+        im.style.opacity = '';
+        settled++;
+      }
+    } catch (e) {}
+  }
+  return settled;
+})()"##;
+
+fn freeze_faded_images(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": FADED_IMG_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let settled = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if settled > 0 {
+        eprintln!("[webfossil] フェード途中で凍っていた画像を {settled} 枚可視化しました");
     }
     Ok(())
 }
