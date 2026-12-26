@@ -2197,6 +2197,7 @@ fn take_dom(conn: &mut Spawned, session: &str, label: &str, fast: bool) -> Resul
     // タブと同じ区画の時間として計る。
     freeze_top_layer(conn, session)?;
     freeze_shadow_dom(conn, session)?;
+    freeze_scroll_positions(conn, session)?;
     let t_tabs = t0.elapsed().as_millis() as u64;
     let html = conn.call(
         "Runtime.evaluate",
@@ -2521,6 +2522,43 @@ fn freeze_tabs(conn: &mut Spawned, session: &str) -> Result<()> {
     Ok(())
 }
 
+
+/// 要素のスクロール位置は outerHTML に残らない。読み込み時に頁の JS が
+/// 送った器（実測: Bootstrap ドキュメントの左サイドバー）は、保存物では
+/// 先頭に戻ってしまう。引き取り直前に、送れる器の位置だけを
+/// data-gy-scroll へ控え、配信側で戻す。
+const SCROLL_JS: &str = r##"(() => {
+  let n = 0;
+  const MAX = 200;
+  for (const el of document.querySelectorAll('body *')) {
+    if (n >= MAX) { break; }
+    const st = el.scrollTop | 0;
+    const sl = el.scrollLeft | 0;
+    if (!st && !sl) { continue; }
+    if (el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth) { continue; }
+    el.setAttribute('data-gy-scroll', st + ',' + sl);
+    n++;
+  }
+  return n;
+})()"##;
+
+fn freeze_scroll_positions(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": SCROLL_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let n = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if n > 0 {
+        eprintln!("[webfossil] 要素のスクロール位置を {n} 件控えました");
+    }
+    Ok(())
+}
+
 fn freeze_top_layer(conn: &mut Spawned, session: &str) -> Result<()> {
     let out = conn.call(
         "Runtime.evaluate",
@@ -2723,6 +2761,17 @@ const TABS_JS: &str = r##"(async () => {
       return true;
     });
     if (usable.length < 2) { continue; }
+    // 頁を開いた時点で選ばれているタブが列の先頭とは限らない（実測: OWID
+    // grapher は DOM 順の先頭が Table で、初期選択は Chart）。先頭を初期状態と
+    // 決め打ちすると、最後の「戻す」押下で別のタブが選ばれたまま保存され、
+    // 魚拓の初期表示が頁の既定とずれる。初期選択を先に特定しておく。
+    let initial = usable.findIndex((t) =>
+      t.getAttribute('aria-selected') === 'true' ||
+      t.getAttribute('data-selected') === 'true' ||
+      t.getAttribute('aria-current') === 'true' ||
+      (t.classList && t.classList.contains('active')));
+    if (initial < 0) { initial = 0; }
+    const probeIdx = initial === 0 ? 1 : 0;
     const chain = [];
     for (let up = usable[0].parentElement, i = 0; up && up !== document.documentElement && i < 12; up = up.parentElement, i++) {
       chain.push(up);
@@ -2746,14 +2795,14 @@ const TABS_JS: &str = r##"(async () => {
       await settle();
       return true;
     };
-    if (!(await press(1))) { continue; }
+    if (!(await press(probeIdx))) { continue; }
     const before = base.split(',');
     const after = sig().split(',');
     let deepest = -1;
     for (let i = 0; i < after.length && i < before.length; i++) {
       if (after[i] !== before[i]) { deepest = i; }
     }
-    if (deepest < 0) { await press(0); continue; }
+    if (deepest < 0) { await press(initial); continue; }
     // 差し替え先は「押すと中身が入れ替わった要素」のうち、内容を持つ大きさの
     // 最小のもの。実測では左パネル (408x812) が選ばれ、地図の舞台全体
     // (1425x836) は選ばれない。タブ列を内包していてもよい（左パネルは内包する）。
@@ -2781,21 +2830,21 @@ const TABS_JS: &str = r##"(async () => {
         }
       }
     }
-    if (!host || host === document.body || host === document.documentElement) { await press(0); continue; }
-    if (!host.contains(usable[0])) { await press(0); continue; }
-    await press(0);
+    if (!host || host === document.body || host === document.documentElement) { await press(initial); continue; }
+    if (!host.contains(usable[0])) { await press(initial); continue; }
+    await press(initial);
     const states = [];
     const lens = [];
     let ok = true;
     for (let i = 0; i < usable.length; i++) {
-      if (i > 0 && !(await press(i))) { ok = false; break; }
+      if (!(await press(i))) { ok = false; break; }
       if (!document.contains(host)) { ok = false; break; }
       const html = host.innerHTML;
       if (html.length > LIMIT) { ok = false; break; }
       states.push(html);
       lens.push((host.innerText || '').length);
     }
-    await press(0);
+    await press(initial);
     if (!ok || states.length < 2) { continue; }
     if (new Set(states).size < 2) { continue; }
     if (Math.max.apply(null, lens) - Math.min.apply(null, lens) < 40) { continue; }
@@ -4766,6 +4815,20 @@ mod tests {
             "各タブにどの状態かを書いておく"
         );
         assert!(TABS_JS.contains("data-gy-tabstate"), "状態ごとに中身を分けて控える");
+        assert!(
+            TABS_JS.contains("aria-selected") && TABS_JS.contains("let initial"),
+            "初期選択のタブを特定してから控える"
+        );
+        assert!(
+            TABS_JS.contains("await press(initial)"),
+            "最後は初期選択のタブへ戻してから保存する"
+        );
+        assert!(SCROLL_JS.contains("data-gy-scroll"), "スクロール位置を控える目印");
+        assert!(
+            SCROLL_JS.contains("el.scrollHeight <= el.clientHeight"),
+            "送れる器だけを対象にする"
+        );
+        assert!(src.contains("要素のスクロール位置を"), "何件控えたかをログに出す");
         assert!(
             TABS_JS.contains("cr.width < 120 || cr.height < 200"),
             "差し替え先は内容を持つ大きさの要素に限る"

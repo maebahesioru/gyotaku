@@ -277,6 +277,52 @@ fn is_placeholder_src(src: &str) -> bool {
 /// JS が画面に入ったものから差し替える。第10ラウンド）。描画段へ回せば
 /// 差し替えが起きた状態で保存できる。当て絵 src ＋ data 属性に絶対 URL
 /// という img がまとまってある頁だけを対象にする。
+/// コード断片に `language-*` の目印だけが付いていて、まだ色付けされて
+/// いない頁。Prism や highlight.js は読み込み後にコードをトークン span へ
+/// 割り直す。本文が厚い静的頁ほどこの形になり、「殻ではない」だけを見ると
+/// 描画不要と判断して、色付けと、同じ読み込みで走る他の JS の仕上げ
+/// （実測: animate.style の隅のリボンと文書索引、Bootstrap 文書のサイド
+/// バーの現在位置スクロール）まで丸ごと抜けた魚拓になっていた。
+pub fn has_unhighlighted_code(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    if !lower.contains("language-") || !(lower.contains("<code") || lower.contains("<pre")) {
+        return false;
+    }
+    // サーバー側で色付け済みの頁は、割り直しが終わっているので対象外。
+    !(lower.contains("class=\"token") || lower.contains("hljs-"))
+}
+
+#[cfg(test)]
+mod unhighlighted_code_tests {
+    use super::has_unhighlighted_code;
+
+    #[test]
+    fn prism_style_page_needs_a_render() {
+        // 実測 animate.style / Bootstrap 文書の形: 本文は厚く静的に見えるが、
+        // コードの色付けは読み込み後の JS が付ける。
+        let page = "<html><head><script src=\"/prism.min.js\"></script></head>\
+                    <body><h1>Docs</h1><p>本文テキスト。</p>\
+                    <pre><code class=\"language-css\">a { color: red; }</code></pre></body></html>";
+        assert!(has_unhighlighted_code(page));
+    }
+
+    #[test]
+    fn server_highlighted_page_stays_unrendered() {
+        let page = "<html><head><script src=\"/app.js\"></script></head>\
+                    <body><pre><code class=\"language-css\"><span class=\"token property\">color</span></code></pre></body></html>";
+        assert!(!has_unhighlighted_code(page));
+    }
+
+    #[test]
+    fn code_without_scripts_is_inert() {
+        let page = "<body><pre><code class=\"language-css\">a { color: red; }</code></pre></body>";
+        assert!(!has_unhighlighted_code(page));
+    }
+}
+
 pub fn has_placeholder_lazy_images(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     if !lower.contains("<script") {

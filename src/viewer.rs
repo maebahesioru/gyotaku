@@ -2071,6 +2071,27 @@ const SCRIPT: &str = r##"
   setTimeout(fitFrames, 600);
   addEventListener('resize', function () { fitFrames(); }, { passive: true });
 })();
+(function () {
+  'use strict';
+  if (window.__gyScroll) { return; }
+  window.__gyScroll = 1;
+  var doc = document;
+  // 取得のときに控えた要素のスクロール位置を戻す（読み込み時に頁の JS が
+  // 送っていたサイドバー等が、保存物では先頭に戻ってしまうため）。
+  function restore() {
+    var list = doc.querySelectorAll('[data-gy-scroll]');
+    for (var i = 0; i < list.length; i++) {
+      var parts = (list[i].getAttribute('data-gy-scroll') || '').split(',');
+      var t = parseInt(parts[0], 10);
+      var l = parseInt(parts[1], 10);
+      if (!isNaN(t)) { list[i].scrollTop = t; }
+      if (!isNaN(l)) { list[i].scrollLeft = l; }
+    }
+  }
+  restore();
+  doc.addEventListener('DOMContentLoaded', restore);
+  addEventListener('load', restore);
+})();
 "##;
 #[cfg(test)]
 mod tests {
@@ -2319,6 +2340,7 @@ mod tests {
         assert!(SCRIPT.contains("window.__gyTabs"), "タブの差し替えが仕込まれていない");
         assert!(SCRIPT.contains("closest('[data-gy-tabhost]')"), "差し替え先を目印で探す");
         assert!(SCRIPT.contains("data-gy-tabstore"), "控えた中身の置き場を引く");
+        assert!(SCRIPT.contains("data-gy-scroll"), "控えたスクロール位置を戻す");
         assert!(SCRIPT.contains("data-gy-tabstate"), "状態番号で中身を選ぶ");
         assert!(
             SCRIPT.contains(r#"doc.querySelector('[data-gy-tabpane="' + key + '"]')"#),

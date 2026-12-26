@@ -1267,7 +1267,7 @@ fn url_body(bytes: &[u8], mut j: usize) -> Option<(usize, usize)> {
 /// `data-gy-pop` は取得のときに開いて控えたメニューの中身（HTML 文字列）で、
 /// 配信時にだけ再生する。どれも値が CSS を選ぶか、配信側の自前スクリプトが
 /// 読むだけで、頁のスクリプトは動かせない（CSP も script-src を塞いでいる）。
-const KEPT_DATA_ATTRIBUTES: [&str; 24] = [
+const KEPT_DATA_ATTRIBUTES: [&str; 25] = [
     "data-bs-theme",
     "data-theme",
     "data-color-mode",
@@ -1304,6 +1304,8 @@ const KEPT_DATA_ATTRIBUTES: [&str; 24] = [
     "data-selected",
     "data-highlighted",
     "data-active",
+    // 取得のときに控えた要素のスクロール位置。配信側のスクリプトが読み戻して戻す。
+    "data-gy-scroll",
 ];
 
 /// この data 属性は配色の切り替えに使われるので残す、という判定。
