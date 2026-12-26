@@ -827,7 +827,9 @@ async fn finish_capture(
         let mut css_budget = MAX_CSS_RESOURCES;
         // 保存の優先順位は「CSS 本文 → 画像 → フォント → 動画・スクリプト」。CSS を先行させると
         // CSS が参照するフォント（ページによっては数十MB）が予算を食い、画像や動画が落ちる。
-        // そこで CSS 本体分の枠を確保してから残りを画像優先で保存し、最後に CSS 本体と入れ子を保存する。
+        // そこで CSS 本体分の枠を確保してから残りを画像優先で保存し、最後に CSS を処理する。
+        // CSS 処理は 2 パス: 本文は上限超過でも必ず保存し、入れ子素材は本文の
+        // 後に残り予算で保存する（store_css 側の遅延キュー。第12ラウンド修正）。
         let css_reserve: u64 = css_jobs.iter().map(|(_, b, _)| b.len() as u64).sum::<u64>() * 2 + 1024 * 1024;
         let rest_cap = (fetch::MAX_TOTAL_RESOURCES as u64).saturating_sub(css_reserve);
         let store_rank = |kind: sanitize::ResourceKind| match kind {
@@ -839,25 +841,38 @@ async fn finish_capture(
         };
         rest.sort_by_key(|(req, _, _)| store_rank(req.kind));
         let t_store = Instant::now();
+        let mut rest_skipped = 0usize;
         for (req, f, mime) in rest {
             if sink.total + f.body.len() as u64 > rest_cap {
+                rest_skipped += 1;
                 continue;
             }
             let _ = sink.store(state, &req.url, &f.body, &mime).await;
         }
         let ms_store = t_store.elapsed().as_millis() as u64;
+        // CSS 本文は総量上限を超えても全て保存する（store_css が store_priority
+        // で保存する）ので、ここで早期 break はしない。落ちた場合は必ず残す。
         for (url, body, mime) in css_jobs {
-            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
-                break;
+            if store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref())
+                .await
+                .is_none()
+            {
+                eprintln!("[webfossil] CSS を保存できなかった: {url}");
             }
-            let _ = store_css(state, &mut sink, &url, &body, &mime, 1, &mut css_budget, cookies.as_deref()).await;
+        }
+        // パス2: CSS の入れ子素材を残り予算で保存する。収まらなかった分は
+        // store 側が URL つきでログに残す。
+        for (nested_url, nested_body, nested_mime) in std::mem::take(&mut sink.deferred_nested) {
+            let _ = sink.store(state, &nested_url, &nested_body, &nested_mime).await;
         }
         for (font_url, font_body, font_mime) in std::mem::take(&mut sink.deferred_fonts) {
             let _ = sink.store(state, &font_url, &font_body, &font_mime).await;
         }
         let ms_css = t_store.elapsed().as_millis() as u64 - ms_store;
         eprintln!(
-            "[webfossil] 素材の内訳 先取り {reused} 本 / 取得 {ms_wave}ms / 保存 {ms_store}ms / CSS の入れ子 {ms_css}ms（{css_count} 本）"
+            "[webfossil] 素材の内訳 先取り {reused} 本 / 取得 {ms_wave}ms / 保存 {ms_store}ms / CSS の入れ子 {ms_css}ms（{css_count} 本）/ 総量 {} バイト（上限 {}）/ 容量で見送り {rest_skipped} 本",
+            sink.total,
+            fetch::MAX_TOTAL_RESOURCES
         );
     }
 
@@ -1347,6 +1362,10 @@ struct ResourceSink {
     saved: BTreeMap<String, String>,
     total: u64,
     deferred_fonts: Vec<(Url, Vec<u8>, String)>,
+    /// CSS の入れ子素材（画像など）の遅延保存キュー。CSS 本文を全て保存し
+    /// 終えてから残り予算で保存する（本文より先に保存すると、後続の CSS
+    /// 本文が総量上限で落ちる。第12ラウンドの Steam 欠陥対策）。
+    deferred_nested: Vec<(Url, Vec<u8>, String)>,
 }
 
 impl ResourceSink {
@@ -1358,12 +1377,43 @@ impl ResourceSink {
         bytes: &[u8],
         mime: &str,
     ) -> Option<String> {
+        self.store_inner(state, url, bytes, mime, true).await
+    }
+
+    /// CSS 本文専用の保存。総量上限を超えても必ず保存する（CSS が 1 本でも
+    /// 欠けると頁全体の見た目が崩れるため、本文は画像より優先する）。
+    async fn store_priority(
+        &mut self,
+        state: &Arc<AppState>,
+        url: &Url,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Option<String> {
+        self.store_inner(state, url, bytes, mime, false).await
+    }
+
+    async fn store_inner(
+        &mut self,
+        state: &Arc<AppState>,
+        url: &Url,
+        bytes: &[u8],
+        mime: &str,
+        enforce_cap: bool,
+    ) -> Option<String> {
         let hash = util::sha256_hex(bytes);
         if self.by_hash.contains_key(&hash) {
             self.saved.insert(url.to_string(), hash.clone());
             return Some(hash);
         }
-        if self.total + bytes.len() as u64 > fetch::MAX_TOTAL_RESOURCES as u64 {
+        if enforce_cap && self.total + bytes.len() as u64 > fetch::MAX_TOTAL_RESOURCES as u64 {
+            // 打ち切りは無言にしない（第12ラウンド: 末尾 CSS が無言で落ち、
+            // 原因特定が遅れた）。
+            eprintln!(
+                "[webfossil] 素材を総量上限で落とした: {url}（{} バイト、総量 {} / 上限 {}）",
+                bytes.len(),
+                self.total,
+                fetch::MAX_TOTAL_RESOURCES
+            );
             return None;
         }
         let path = state.blob_path(&hash);
@@ -1382,6 +1432,9 @@ impl ResourceSink {
 
 /// CSS を保存する。中の url()/@import も素材として取り込み、参照を /r/{hash} に差し替える。
 /// 深さ MAX_CSS_DEPTH まで再帰し、それ以上は中の参照を潰して外部 URL を残さない。
+/// 本文は総量上限を超えても必ず保存し（store_priority）、入れ子素材は
+/// sink.deferred_nested / deferred_fonts へ回して全 CSS 本文の後に保存する
+/// 2 パス方式（第12ラウンド修正）。
 async fn store_css(
     state: &Arc<AppState>,
     sink: &mut ResourceSink,
@@ -1416,15 +1469,15 @@ async fn store_css(
                 )
             })
             .collect();
+        let mut nested_cut = false;
         for (i, req, fetched_res) in fetch_all(state, pending, cookies, Some(url.as_str())).await {
-            if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
-                break;
-            }
             let Ok(f) = fetched_res else {
                 continue;
             };
             let inner_mime = resource_mime(&f.content_type, req.kind, &req.url);
             if inner_mime.starts_with("text/css") {
+                // 子 CSS の本文は総量上限を超えても取り込む（親の書き換えに
+                // 確定 hash が要る。本文同士は予算で落とさない）。
                 if depth < MAX_CSS_DEPTH {
                     // 子の CSS を先に処理してから、その確定 hash を親へ差し込む
                     deeper.push((i, req.url, f.body.to_vec(), inner_mime));
@@ -1436,26 +1489,44 @@ async fn store_css(
                     // 深さ上限の CSS も .g-page 配下へ閉じ込める（外部 URL を残さない）
                     let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
                     if let Some(h) = sink
-                        .store(state, &req.url, scoped.as_bytes(), &inner_mime)
+                        .store_priority(state, &req.url, scoped.as_bytes(), &inner_mime)
                         .await
                     {
                         nested.insert(refs[i].url.to_string(), h);
                     }
                 }
+            } else if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
+                // 予算切れ後の入れ子（画像・フォント）は見送る。CSS 本文の
+                // 処理は続けるので、ここでは break せず読み飛ばす。
+                if !nested_cut {
+                    nested_cut = true;
+                    eprintln!(
+                        "[webfossil] 総量上限に達したため CSS の入れ子素材を見送る: {url}（総量 {} / 上限 {}）",
+                        sink.total,
+                        fetch::MAX_TOTAL_RESOURCES
+                    );
+                }
+                continue;
             } else if inner_mime.starts_with("font/") {
                 // フォントは親 CSS より後で保存する（大きなフォント群が親や画像の枠を食わないように）。
                 // hash は内容から決まるので、差し替え用の名前は先に確定できる。
                 nested.insert(refs[i].url.to_string(), util::sha256_hex(&f.body));
                 deferred_fonts.push((req.url.clone(), f.body.to_vec(), inner_mime));
-            } else if let Some(h) = sink.store(state, &req.url, &f.body, &inner_mime).await {
-                nested.insert(refs[i].url.to_string(), h);
+            } else {
+                // 入れ子素材はその場で保存せず、全 CSS 本文の保存が終わって
+                // から残り予算でまとめて保存する（フォントと同じ遅延方式。
+                // hash は内容から決まるので差し替え名は先に確定できる）。
+                // 先行 CSS の入れ子が予算を食い切り、後続の CSS 本文が
+                // 落ちるのを防ぐ（第12ラウンドの Steam 欠陥対策）。
+                nested.insert(refs[i].url.to_string(), util::sha256_hex(&f.body));
+                sink.deferred_nested
+                    .push((req.url.clone(), f.body.to_vec(), inner_mime));
             }
         }
     }
     for (i, child_url, child_body, child_mime) in deeper {
-        if sink.total >= fetch::MAX_TOTAL_RESOURCES as u64 {
-            break;
-        }
+        // 子 CSS の本文も予算超過で落とさない（store_priority で保存される）。
+        // 入れ子の打ち切りは再帰先の総量チェックが担う。
         let child = Box::pin(store_css(
             state,
             sink,
@@ -1475,7 +1546,11 @@ async fn store_css(
     // 外部 CSS もインライン style と同じくスコープ化して保存する。
     // これが無いと元サイトの body{...} や html{...} が魚拓ページの外枠まで効いてしまう。
     let scoped = sanitize::scope_css(&rewritten, GY_PAGE_SCOPE);
-    let stored = sink.store(state, url, scoped.as_bytes(), mime).await;
+    // 本文は総量上限を超えても必ず保存する（第12ラウンド修正の要）。
+    let stored = sink.store_priority(state, url, scoped.as_bytes(), mime).await;
+    if stored.is_none() {
+        eprintln!("[webfossil] CSS 本文を保存できなかった: {url}");
+    }
     // フォントは全 CSS 本体の保存が終わってから残り枠でまとめて保存する
     // （1枚ごとの直後に保存すると先に処理した CSS のフォントが後続の CSS 本体の枠を食う）。
     sink.deferred_fonts.append(&mut deferred_fonts);
@@ -2608,6 +2683,111 @@ mod tests {
             src.contains("referer_item.as_deref()"),
             "各素材の取得に Referer を渡す"
         );
+    }
+
+    // 第12ラウンドの Steam 欠陥の固定: 素材総量が上限に達する頁では、
+    // 先行 CSS の入れ子素材が予算を食い切り、辞書順最後尾の CSS 本文が
+    // 上限チェックで無言に落ちた（shared_global.css / shared_responsive.css）。
+    // 修正後は CSS 本文が上限超過でも全て保存され、入れ子はパス2で
+    // 残り予算に収まる分だけ保存される。
+    #[tokio::test]
+    async fn css_bodies_are_saved_even_when_the_budget_is_full() {
+        use super::{store_css, ResourceSink};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 入れ子画像（1.5MiB）を返すだけの小さな配信元。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = vec![7u8; 1536 * 1024];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("webfossil-test-{}", crate::util::new_id()));
+        let state = super::AppState::new(dir.clone(), "https://g.example".into(), None, true)
+            .await
+            .expect("state");
+
+        let mut sink = ResourceSink::default();
+        // 総量上限まで残り 2MiB の状態を再現する（total はカウンタなので
+        // 直接進める。blob 実体はこのテストでは読まない）。
+        sink.total = (crate::fetch::MAX_TOTAL_RESOURCES - 2 * 1024 * 1024) as u64;
+
+        let mut budget = 16usize;
+        // 先行 CSS: 入れ子画像 1.5MiB を参照する。旧実装ではこの入れ子が
+        // 先に保存されて残り枠を食い、後続の本文が落ちた。
+        let first_url = Url::parse(&format!("http://127.0.0.1:{port}/a_first.css")).unwrap();
+        let first_body =
+            format!(".first {{ background: url(http://127.0.0.1:{port}/nested.png); }}");
+        let h1 = store_css(
+            &state,
+            &mut sink,
+            &first_url,
+            first_body.as_bytes(),
+            "text/css",
+            1,
+            &mut budget,
+            None,
+        )
+        .await;
+        assert!(h1.is_some(), "先行 CSS 本文が保存される");
+
+        // 辞書順最後尾の CSS。本文 3MiB 強＋固有の規則を持つ。残り枠
+        // （2MiB）に本文単体でも収まらないので、上限超過でも保存する
+        // 優先保存でなければ落ちる。
+        let last_url = Url::parse(&format!("http://127.0.0.1:{port}/z_last.css")).unwrap();
+        let mut last_body = String::from(".last-chance-rule { color: blue; }\n/*");
+        last_body.push_str(&"x".repeat(3 * 1024 * 1024));
+        last_body.push_str("*/");
+        let h2 = store_css(
+            &state,
+            &mut sink,
+            &last_url,
+            last_body.as_bytes(),
+            "text/css",
+            1,
+            &mut budget,
+            None,
+        )
+        .await;
+        assert!(h2.is_some(), "最後尾の CSS 本文が上限超過でも保存される");
+        assert!(sink.saved.contains_key(&first_url.to_string()));
+        let last_hash = sink
+            .saved
+            .get(&last_url.to_string())
+            .expect("最後尾 CSS が saved に残る");
+        let saved_last = tokio::fs::read(state.blob_path(last_hash))
+            .await
+            .expect("blob を読める");
+        let saved_last = String::from_utf8_lossy(&saved_last);
+        assert!(
+            saved_last.contains("last-chance-rule"),
+            "固有の規則が保存本文に残る"
+        );
+
+        // パス2（入れ子を残り予算で保存）を回しても CSS 本文は残ったまま。
+        for (u, b, m) in std::mem::take(&mut sink.deferred_nested) {
+            let _ = sink.store(&state, &u, &b, &m).await;
+        }
+        assert!(sink.saved.contains_key(&last_url.to_string()));
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
     fn attr(node: &kuchiki::NodeRef, name: &str) -> Option<String> {
