@@ -2054,6 +2054,11 @@ fn interact_and_settle(conn: &mut Spawned, session: &str, fast: bool) -> Result<
     if !fast {
         pass_gate(conn, session);
     }
+    // 押す前に器のスクロール位置を控えておく（復元は引き取り側。
+    // snapshot_scroll_positions のコメント参照）。
+    if !fast {
+        snapshot_scroll_positions(conn, session)?;
+    }
     // どの段が高いのかは勘で決めず、毎回ログに出す（5 秒化の当てどころ）。
     let t0 = std::time::Instant::now();
     let interacted = conn.call(
@@ -2543,6 +2548,9 @@ const SCROLL_JS: &str = r##"(() => {
 })()"##;
 
 fn freeze_scroll_positions(conn: &mut Spawned, session: &str) -> Result<()> {
+    // 操作段の前に控えた位置（snapshot_scroll_positions）があり、引き取り
+    // 時点で 0 へ戻っている器は、操作前の位置へ戻してから控える。
+    restore_scroll_positions(conn, session)?;
     let out = conn.call(
         "Runtime.evaluate",
         json!({ "expression": SCROLL_JS, "returnByValue": true }),
@@ -2555,6 +2563,81 @@ fn freeze_scroll_positions(conn: &mut Spawned, session: &str) -> Result<()> {
         .unwrap_or(0);
     if n > 0 {
         eprintln!("[webfossil] 要素のスクロール位置を {n} 件控えました");
+    }
+    Ok(())
+}
+
+/// 操作段に入る前に、送られている器の位置を頁側へ控えておく。操作（展開
+/// ボタンのクリック等）の副作用で位置が先頭へ戻る頁があり、引き取り時点の
+/// 値だけ見ると「読み込み時に頁の JS が送った位置」を落としてしまう
+/// （実測: Bootstrap ドキュメントの左サイドバーが、読み込み直後は
+/// 送られていたのに引き取り時点で 0 だった回がある）。控えは要素そのもの
+/// への参照で持つので、操作で要素が差し替わった場合は復元の対象にしない。
+const SCROLL_SNAPSHOT_JS: &str = r##"(() => {
+  const map = new Map();
+  for (const el of document.querySelectorAll('body *')) {
+    const st = el.scrollTop | 0;
+    const sl = el.scrollLeft | 0;
+    if (!st && !sl) { continue; }
+    if (el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth) { continue; }
+    map.set(el, st + ',' + sl);
+  }
+  window.__gyScrollSnap = map;
+  return map.size;
+})()"##;
+
+fn snapshot_scroll_positions(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": SCROLL_SNAPSHOT_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let n = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if n > 0 {
+        eprintln!("[webfossil] 操作前の要素スクロール位置を {n} 件控えました");
+    }
+    Ok(())
+}
+
+/// 引き取り時点で 0 へ戻っている器だけ、操作前の控えから位置を戻す。
+/// 操作で正当に動いた（0 でない）器には触らない。頁自身の JS が後から
+/// 先頭へ戻した器との区別はつかないが、読み込み直後の位置こそ魚拓で
+/// 再現すべき見た目だという判断で戻す。
+const SCROLL_RESTORE_JS: &str = r##"(() => {
+  const map = window.__gyScrollSnap;
+  if (!map) { return 0; }
+  let n = 0;
+  for (const [el, pos] of map) {
+    if (!el.isConnected) { continue; }
+    if ((el.scrollTop | 0) !== 0 || (el.scrollLeft | 0) !== 0) { continue; }
+    const parts = pos.split(',');
+    const st = parseInt(parts[0], 10) || 0;
+    const sl = parseInt(parts[1], 10) || 0;
+    if (!st && !sl) { continue; }
+    el.scrollTop = st;
+    el.scrollLeft = sl;
+    if ((el.scrollTop | 0) === st && (el.scrollLeft | 0) === sl) { n++; }
+  }
+  return n;
+})()"##;
+
+fn restore_scroll_positions(conn: &mut Spawned, session: &str) -> Result<()> {
+    let out = conn.call(
+        "Runtime.evaluate",
+        json!({ "expression": SCROLL_RESTORE_JS, "returnByValue": true }),
+        Some(session),
+    )?;
+    let n = out
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if n > 0 {
+        eprintln!("[webfossil] 操作で先頭へ戻っていた要素スクロール位置を {n} 件、操作前の位置へ戻しました");
     }
     Ok(())
 }
@@ -4732,7 +4815,35 @@ mod tests {
         );
     }
 
-    #[test]
+        #[test]
+    fn scroll_positions_are_snapshotted_before_interaction() {
+        // 操作の副作用で器のスクロール位置が先頭へ戻る頁がある。操作前に
+        // 控えておき、引き取り時点で 0 へ戻っていたら操作前の位置へ戻す。
+        assert!(SCROLL_SNAPSHOT_JS.contains("__gyScrollSnap"), "控えの置き場所");
+        assert!(
+            SCROLL_SNAPSHOT_JS.contains("map.set(el, st + ',' + sl)"),
+            "要素そのものへ紐付けて控える"
+        );
+        assert!(
+            SCROLL_RESTORE_JS.contains("el.isConnected"),
+            "差し替わった要素は戻さない"
+        );
+        assert!(
+            SCROLL_RESTORE_JS.contains("(el.scrollTop | 0) !== 0"),
+            "0 へ戻った器だけを対象にする"
+        );
+        let src = include_str!("cdp.rs");
+        assert!(
+            src.contains("snapshot_scroll_positions(conn, session)?"),
+            "操作段の入口で控える呼び出しがある"
+        );
+        assert!(
+            src.contains("restore_scroll_positions(conn, session)?"),
+            "引き取り側で戻す呼び出しがある"
+        );
+    }
+
+#[test]
     fn runtime_css_and_player_thumbnails_are_taken_before_the_dom() {
         // 操作段が走らない頁（nicovideo は「描画 23470ms / 操作なし」）でも、
         // プレイヤーの代わりの静止画と CSS-in-JS の規則は引き取り前に写し取る。
