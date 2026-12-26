@@ -731,10 +731,10 @@ async fn archive_html_is_never_cached_by_the_browser() {
 }
 
 
-/// 作成のレート制限（同一送信元 5件/時）と同一URLクールダウンの配線。
+/// 同一URLクールダウンの配線と、作成レート制限が既定で無制限であること。
 /// クールダウン中は既存の魚拓を返し、削除トークンは発行しない。
 #[tokio::test]
-async fn create_rate_limit_and_cooldown() {
+async fn create_cooldown_and_no_default_rate_limit() {
     let (app, dir) = app().await;
     let cap = |url: &str| {
         post_json(
@@ -757,15 +757,13 @@ async fn create_rate_limit_and_cooldown() {
     let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v1["id"], v2["id"], "同じ魚拓が返る: {body}");
     assert_eq!(v2["delete_token"].as_str().unwrap_or_default(), "", "{body}");
-    // 残り3件で時間枠（既定5件/時）に達し、次の新規作成は 429。
-    for u in ["rl-b", "rl-c", "rl-d"] {
+    // レート制限は 2026-12-27 に撤廃済み（既定は無制限）。旧上限（5件/時）を
+    // 超えて作っても 429 にならない。仕組み自体の判定は service の単体テスト
+    // rate_decision_enforces_hourly_and_daily が引き続き担保する。
+    for u in ["rl-b", "rl-c", "rl-d", "rl-e", "rl-f", "rl-g"] {
         let (s, _, body) = send(&app, cap(&format!("https://example.com/{u}"))).await;
         assert_eq!(s, StatusCode::CREATED, "{u}: {body}");
     }
-    let (s, h, body) = send(&app, cap("https://example.com/rl-e")).await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert!(body.contains("rate_limited"), "{body}");
-    assert!(h.get(header::RETRY_AFTER).is_some(), "Retry-After が要る");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -946,9 +944,9 @@ fn urlencoding(s: &str) -> String {
     out
 }
 
-/// 非同期でも受け付け時点でレート制限が効く（裏で走る分だけ枠をすり抜けさせない）。
+/// レート制限の撤廃後は、非同期作成も受け付け時点で 429 にならず受理される。
 #[tokio::test]
-async fn async_create_rate_limit_applies_at_acceptance() {
+async fn async_create_not_rate_limited_by_default() {
     let (app, dir) = app().await;
     let cap = |url: &str| {
         post_json(
@@ -964,7 +962,7 @@ async fn async_create_rate_limit_applies_at_acceptance() {
         let (s, _, body) = send(&app, cap(&format!("https://example.com/{u}"))).await;
         assert_eq!(s, StatusCode::CREATED, "{u}: {body}");
     }
-    let (s, h, body) = send(
+    let (s, _, body) = send(
         &app,
         post_json(
             "/api/v1/archives",
@@ -972,8 +970,6 @@ async fn async_create_rate_limit_applies_at_acceptance() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert!(body.contains("rate_limited"), "{body}");
-    assert!(h.get(header::RETRY_AFTER).is_some(), "Retry-After が要る");
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
     let _ = std::fs::remove_dir_all(dir);
 }
