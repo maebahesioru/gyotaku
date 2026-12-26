@@ -767,6 +767,17 @@ fn lock_warm() -> std::sync::MutexGuard<'static, Option<Warm>> {
     warm_slot().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 温め中の Chrome を捨てる。
+///
+/// 描画が CDP 切断で失敗したとき、半死にの Chrome が枠に残っていると
+/// 次の描画も同じ切断を繰り返す。呼び出し側が「最後にもう一度描く」
+/// 前にこれを呼ぶと、まっさらな Chrome で描き直せる（第17ラウンド）。
+pub fn drop_warm_chrome() {
+    if let Some(w) = lock_warm().take() {
+        w.close();
+    }
+}
+
 /// 温めた Chrome を取り出す。古すぎるものは畳んで None を返す。
 fn warm_take() -> Option<Warm> {
     match lock_warm().take() {

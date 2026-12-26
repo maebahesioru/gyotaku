@@ -1079,6 +1079,16 @@ async fn render_once(
     }
 }
 
+/// エラーが CDP の接続切断そのものかどうか（予算切れとは区別する）。
+///
+/// 切断は Chrome 側の故障であって頁や予算の問題ではないので、再試行の
+/// 仕方を変える判断に使う。エラーの連鎖のどこかに切断の文言があれば
+/// 切断とみなす。
+fn is_cdp_disconnect(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.to_string().contains("CDP の接続が切れました"))
+}
+
 async fn render_document(
     url: &Url,
     source: &str,
@@ -1123,6 +1133,9 @@ async fn render_document(
                 || render::has_client_filled_sections(source)
                 || render::has_placeholder_lazy_images(source)
                 || render::has_unhighlighted_code(source)
+                || render::has_unrendered_map_widget(source)
+                || render::has_loading_placeholders(source)
+                || render::has_hidden_text_payload(source)
                 || render::has_script_gated_content(source)));
     if want_render {
         // 次は素の HTML を待たずに読み始められるよう、このホストを覚えておく。
@@ -1153,8 +1166,28 @@ async fn render_document(
                 match render_once(url, Some(render::DEEP_BUDGET_MS), press_now, None).await {
                     Ok(deep) => deep,
                     Err(e2) => {
-                        eprintln!("[webfossil] レンダリングを諦めました（素の HTML で保存します）: {e2}");
-                        return None;
+                        // CDP の接続自体が切れた場合は予算不足ではなく Chrome
+                        // 側の故障なので、同じ温め Chrome では深い予算の再試行も
+                        // 同じ切断で落ちやすい。温めを捨てて新しい Chrome で
+                        // 最後に一度だけ描く（実測: VM 再起動直後の不安定な
+                        // 時間帯に grapher 頁が 2 回とも CDP 切断で殻のまま
+                        // 保存された。第17ラウンド）。
+                        if is_cdp_disconnect(&e2) {
+                            eprintln!("[webfossil] CDP 切断で描けなかったので、温め Chrome を捨ててもう一度描きます: {e2}");
+                            cdp::drop_warm_chrome();
+                            match render_once(url, Some(render::DEEP_BUDGET_MS), press_now, None)
+                                .await
+                            {
+                                Ok(deep) => deep,
+                                Err(e3) => {
+                                    eprintln!("[webfossil] レンダリングを諦めました（素の HTML で保存します）: {e3}");
+                                    return None;
+                                }
+                            }
+                        } else {
+                            eprintln!("[webfossil] レンダリングを諦めました（素の HTML で保存します）: {e2}");
+                            return None;
+                        }
                     }
                 }
             }
@@ -2622,13 +2655,27 @@ pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_rewrites, document_class_attr, prefer, rate_decision, CREATE_RATE_DAILY,
-        CREATE_RATE_HOURLY,
+        apply_rewrites, document_class_attr, is_cdp_disconnect, prefer, rate_decision,
+        CREATE_RATE_DAILY, CREATE_RATE_HOURLY,
     };
     use kuchiki::traits::TendrilSink;
     use reqwest::Url;
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cdp_disconnect_is_distinguished_from_other_render_errors() {
+        use anyhow::Context as _;
+        // 切断はエラーの文言で判定する（連鎖の途中でも拾う）。
+        let disconnect = anyhow::Error::msg("CDP の接続が切れました（Target.createBrowserContext）");
+        assert!(is_cdp_disconnect(&disconnect));
+        let wrapped = anyhow::Error::msg("描画に失敗しました")
+            .context("CDP の接続が切れました（Page.navigate）");
+        assert!(is_cdp_disconnect(&wrapped));
+        // 予算切れ等の通常の失敗は切断にしない。
+        let timeout = anyhow::Error::msg("描画の予算を超えました");
+        assert!(!is_cdp_disconnect(&timeout));
+    }
 
     #[test]
     fn rate_decision_enforces_hourly_and_daily() {

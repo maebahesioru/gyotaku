@@ -212,6 +212,242 @@ pub fn has_client_filled_sections(html: &str) -> bool {
     html.matches("<!---->").count() >= 20
 }
 
+/// 地図ウィジェット（Leaflet / MapLibre 等）が JS 初期化待ちのまま残って
+/// いる頁かどうか。
+///
+/// 地図は本文テキストを持たないので、SSR で本文が厚い頁では他のどの
+/// マーカーにも掛からないまま描画を飛ばされ、地図の場所が空白の魚拓に
+/// なる（実測: leafletjs.com。本文は完全に SSR 済みだが、地図の器
+/// `<div id="map">` は空で、タイルも操作ボタンも JS が初期化して初めて
+/// 現れる。第17ラウンド）。ライブラリの読み込みがあり、かつ地図の器が
+/// 空のときだけ描画に回す。器に中身がある（サーバー描画済みの）頁は
+/// 対象にしない。
+pub fn has_unrendered_map_widget(html: &str) -> bool {
+    const LIB_MARKERS: [&str; 9] = [
+        "leaflet@",
+        "leaflet.js",
+        "leaflet.css",
+        "maplibre",
+        "mapbox-gl",
+        "api.mapbox.com",
+        "maps.googleapis.com",
+        "openlayers",
+        "js.arcgis.com",
+    ];
+    let lower = html.to_ascii_lowercase();
+    if !LIB_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    for marker in ["id=\"map\"", "id='map'"] {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let at = from + rel;
+            let Some(tag_start) = lower[..at].rfind('<') else {
+                return false;
+            };
+            let Some(rel_end) = lower[at..].find('>') else {
+                return false;
+            };
+            let tag_end = at + rel_end + 1;
+            let head = &lower[tag_start..tag_end];
+            if head.starts_with('<') && !head.starts_with("</") {
+                if starts_with_close_tag(&lower[tag_end..]) {
+                    return true;
+                }
+            }
+            from = tag_end;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod map_widget_tests {
+    use super::has_unrendered_map_widget;
+
+    #[test]
+    fn leaflet_page_with_empty_map_mount_needs_a_render() {
+        // 実測 leafletjs.com の形: 本文は SSR 済み、地図の器だけが空。
+        let page = "<html><head><link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/leaflet@2.0.0/dist/leaflet.css\"></head>\
+                    <body><p>Leaflet is a JavaScript library for interactive maps.</p>\
+                    <div id=\"map\" class=\"map map-home\"></div><p>Features</p></body></html>";
+        assert!(has_unrendered_map_widget(page));
+    }
+
+    #[test]
+    fn map_with_server_rendered_content_stays_unrendered() {
+        let page = "<html><head><link rel=\"stylesheet\" href=\"/leaflet.css\"></head>\
+                    <body><div id=\"map\"><img src=\"/tile.png\" alt=\"map\"></div></body></html>";
+        assert!(!has_unrendered_map_widget(page));
+    }
+
+    #[test]
+    fn empty_map_div_without_a_map_library_is_inert() {
+        let page = "<body><div id=\"map\"></div><p>店舗の地図は準備中です。</p></body>";
+        assert!(!has_unrendered_map_widget(page));
+    }
+}
+
+/// ライブカウンタ等の「取得中」プレースホルダが大量に残っている頁かどうか。
+///
+/// カウンタ類は初期表示がプレースホルダ文で、実数は JS が取得して差し
+/// 替える。本文自体は SSR で厚いため他のマーカーに掛からず、描画を
+/// 飛ばすとプレースホルダ文だけが魚拓に残る（実測: worldometers。
+/// 素の HTML に "retrieving data" が 66 件あり、魚拓のカウンタ 27 件
+/// すべてがその文のままだった。第17ラウンド）。プレースホルダ文は
+/// 1〜2 件なら静的頁にも混ざるので、まとまった件数がある頁だけを
+/// 描画に回す。
+pub fn has_loading_placeholders(html: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "retrieving data",
+        "now loading",
+        "please wait...",
+        "読み込み中",
+        "読込中",
+        "ロード中",
+    ];
+    let lower = html.to_ascii_lowercase();
+    let total: usize = PHRASES.iter().map(|p| lower.matches(p).count()).sum();
+    total >= 5
+}
+
+#[cfg(test)]
+mod loading_placeholder_tests {
+    use super::has_loading_placeholders;
+
+    #[test]
+    fn counter_page_full_of_placeholders_needs_a_render() {
+        // 実測 worldometers の形: カウンタの初期文が何十件も並ぶ。
+        let mut page = String::from("<html><body><h1>World Population</h1>");
+        for _ in 0..27 {
+            page.push_str("<span class=\"rts-counter\">retrieving data...</span>");
+        }
+        page.push_str("</body></html>");
+        assert!(has_loading_placeholders(&page));
+    }
+
+    #[test]
+    fn a_couple_of_loading_words_stay_unrendered() {
+        let page = "<body><p>読み込み中</p><img src=\"/a.png\" alt=\"now loading\"></body>";
+        assert!(!has_loading_placeholders(page));
+    }
+}
+
+/// 本文テキストの大半が「画面読み上げ専用」の隠し要素の中にしか無い頁
+/// かどうか。
+///
+/// 視覚側を全部 JS で組み立てる頁は、素の HTML にスクリーンリーダー
+/// 向けの本文コピーだけを置くことがある。文字数だけ見ると本文が厚く
+/// 見えるため他のマーカーをすり抜け、描画を飛ばすと真っ白な魚拓に
+/// なる（実測: fontawesome.com。素の HTML の本文 3,832 字すべてが
+/// width:1px の sr-only な <main> の中で、視覚側の器は空だった。
+/// 第17ラウンド）。隠し要素の本文が頁全体の大半を占め、かつ量も
+/// まとまっているときだけ描画に回す。
+pub fn has_hidden_text_payload(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    let total = visible_text_chars(html);
+    if total < 800 {
+        return false;
+    }
+    const VOID_TAGS: [&str; 6] = ["input", "img", "br", "hr", "meta", "link"];
+    let mut hidden = 0usize;
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] != b'<' || !bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+            j += 1;
+        }
+        let name = &lower[name_start..j];
+        let Some(rel_end) = lower[j..].find('>') else {
+            break;
+        };
+        let tag_end = j + rel_end + 1;
+        let tag = &lower[i..tag_end];
+        let is_hidden = !VOID_TAGS.contains(&name)
+            && !tag.ends_with("/>")
+            && (tag.contains("sr-only")
+                || tag.contains("visually-hidden")
+                || ((tag.contains("width:1px") || tag.contains("width: 1px"))
+                    && (tag.contains("clip:rect(0") || tag.contains("clip-path"))));
+        if !is_hidden {
+            i = tag_end;
+            continue;
+        }
+        // 同名タグの入れ子を数えて、対応する閉じタグまでを内側とする。
+        let open = format!("<{name}");
+        let close = format!("</{name}>");
+        let mut depth = 1usize;
+        let mut k = tag_end;
+        let inner_end = loop {
+            let next_open = lower[k..].find(&open).map(|r| k + r);
+            let next_close = lower[k..].find(&close).map(|r| k + r);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    k = o + open.len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break c;
+                    }
+                    k = c + close.len();
+                }
+                _ => break lower.len(),
+            }
+        };
+        hidden += visible_text_chars(&html[tag_end..inner_end]);
+        i = inner_end;
+    }
+    hidden >= 800 && hidden * 2 >= total
+}
+
+#[cfg(test)]
+mod hidden_text_tests {
+    use super::has_hidden_text_payload;
+
+    #[test]
+    fn page_whose_text_lives_in_an_sr_only_block_needs_a_render() {
+        // 実測 fontawesome.com の形: 本文は全部 sr-only の器の中、
+        // 視覚側は JS が組み立てる。
+        let body_text = "Font Awesome is the internet s icon library and toolkit ".repeat(30);
+        let page = format!(
+            "<html><head><script src=\"/app.js\"></script></head><body>\
+             <div id=\"vue-container\"><main style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)\">\
+             <h1>Font Awesome</h1><p>{body_text}</p></main></div></body></html>"
+        );
+        assert!(has_hidden_text_payload(&page));
+    }
+
+    #[test]
+    fn normal_page_with_a_small_sr_only_note_stays_unrendered() {
+        let visible = "これは普通の静的な本文です。".repeat(60);
+        let page = format!(
+            "<html><head><script src=\"/app.js\"></script></head><body>\
+             <span class=\"sr-only\">メニューを開く</span><p>{visible}</p></body></html>"
+        );
+        assert!(!has_hidden_text_payload(&page));
+    }
+
+    #[test]
+    fn hidden_payload_without_scripts_is_inert() {
+        let body_text = "some long hidden text for screen readers only ".repeat(30);
+        let page = format!(
+            "<body><main style=\"width:1px;clip:rect(0,0,0,0)\"><p>{body_text}</p></main></body>"
+        );
+        assert!(!has_hidden_text_payload(&page));
+    }
+}
+
 /// タグ文字列から属性値を取り出す（引用符つきの値のみ）。
 fn tag_attr_value(tag: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=");
