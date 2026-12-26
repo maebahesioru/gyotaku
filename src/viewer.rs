@@ -1855,12 +1855,28 @@ const SCRIPT: &str = r##"
     if (isPx(el.style.bottom) && !el.style.top && !isNaN(b)) {
       rec.mode = 'bottom'; rec.off = b;
     } else if (cb === page && cs.top !== 'auto' &&
-      (cs.bottom === 'auto' || parseFloat(cs.top) <= parseFloat(cs.bottom))) {
+      (cs.bottom === 'auto' || cs.height !== 'auto' ||
+        parseFloat(cs.top) <= parseFloat(cs.bottom))) {
       // 上辺に張り付く fixed（右上の常駐ボタン等）は、頁ラッパーの transform に
       // 閉じ込められると文書と一緒に流れて消える。読み込み時に見えていた画面上の
       // 高さ（スクロール位置で補正した箱の上端＋オフセット）へ貼り直し続ける。
-      rec.mode = 'top'; rec.off = parseFloat(cs.top) || 0;
+      rec.mode = 'top';
+      // top と height が両方決まっている要素は、CSS の規則で bottom が無視され
+      // 上辺錨になる（YouTube watch 頁の #masthead-container は top:0 /
+      // bottom:-56px / height:56px で、bottom の数値だけ見て下辺錨に誤判定すると
+      // ヘッダーが画面の下辺へ落ちる）。height が auto の伸縮要素だけ従来どおり
+      // top と bottom の小さい方で判定する。
       var cbr0 = cb.getBoundingClientRect();
+      // off は computed の top でなく、ピン留め直前の見た目の位置（CB 上端からの
+      // 実測オフセット）から取る。Chrome の返す inset の使用値は、凍結された
+      // 大型アプリ（YouTube watch 頁の #masthead-container）では実際の表示位置と
+      // かけ離れた値（実測 977px、表示は 0 相当）になることがあり、そのまま使うと
+      // ヘッダーが頁の下部へ落ちる。transform の平行移動は位置指定ではないので差し引く。
+      var r0 = el.getBoundingClientRect();
+      var ty0 = 0;
+      var m0 = /matrix\(([^)]*)\)/.exec(cs.transform || '');
+      if (m0) { var parts0 = m0[1].split(','); ty0 = parseFloat(parts0[5]) || 0; }
+      rec.off = Math.round((r0.top - ty0 - cbr0.top) * 10) / 10;
       rec.restTop = cbr0.top + window.scrollY;
     } else if (cb === page && cs.bottom !== 'auto' &&
       (cs.top === 'auto' || parseFloat(cs.bottom) < parseFloat(cs.top))) {
