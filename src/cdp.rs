@@ -2257,7 +2257,9 @@ fn reveal_lazy_content(conn: &mut Spawned, session: &str) -> Result<()> {
 }
 
 /// 頁全体を 1 画面ずつ送り、最後に先頭へ戻して固定ヘッダーが止まるまで待つ。
-/// 短い頁（1 画面に収まる）では何もしない。9 秒で打ち切る。
+/// 短い頁（1 画面に収まる）では何もしない。1 巡は 9 秒で打ち切るが、
+/// src 未割当の絵が減り続けている頁（Unsplash 型）では上に戻って降り直し、
+/// 全体 30 秒まで付き合う（第11ラウンド）。
 const REVEAL_LAZY_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const view = window.innerHeight || 900;
@@ -2268,34 +2270,83 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
   let total = Math.min(body.scrollHeight || 0, 40000);
   const step = Math.round(view * 1.0);
   const t0 = performance.now();
-  let y = 0;
   let pass = 0;
-  while (step > 0 && y < total - view * 0.6) {
-    y += step;
-    window.scrollTo(0, y);
-    pass++;
-    // 固定 220ms を払い切らず、その画面の遅延画像が読み込み終わったら次へ進む
-    // （上限は従来どおり 220ms）。読み込み中の絵が残っている間は待つので画は落ちない。
-    for (let tick = 0; tick < 4; tick++) {
-      await sleep(35);
-      // まだ下に控えている絵は、次の段で画面に入ってから読まれる。ここで
-      // 全画像を待つと、行き先の見えていない絵のために毎段 180ms を払う。
-      const limit = window.scrollY + view * 2;
-      const pending = Array.from(document.images).some((im) => {
-        // src も srcset も無い絵は、サイトの JS がまだ URL を割り当てていない
-        // （実測: Unsplash。スクロールで画面に入ってから React が割り当てる。
-        // complete は真になるので、従来の「読み込み中」判定では素通りし、
-        // 割り当て前の空の img が大量に残った。第10ラウンド）。
-        const unassigned = !im.getAttribute('src') && !im.getAttribute('srcset');
-        if (im.complete && !unassigned) { return false; }
-        const r = im.getBoundingClientRect();
-        if (r.width < 8) { return false; }
-        return r.top + window.scrollY < limit;
-      });
-      if (!pending) { break; }
-    }
+  // src も srcset も無い絵（＝サイトの JS がまだ URL を割り当てていない絵）の数。
+  // 幅のあるものだけ数える（1px の計測画像などは対象外）。
+  const countUnassigned = () => Array.from(document.images).filter((im) => {
+    if (im.getAttribute('src') || im.getAttribute('srcset')) { return false; }
+    return im.getBoundingClientRect().width >= 8;
+  }).length;
+  // いまの画面から 2 画面下までに残っている未割当の絵の数。
+  const nearUnassigned = () => {
+    const limit = window.scrollY + view * 2;
+    return Array.from(document.images).filter((im) => {
+      if (im.getAttribute('src') || im.getAttribute('srcset')) { return false; }
+      const r = im.getBoundingClientRect();
+      if (r.width < 8) { return false; }
+      return r.top + window.scrollY < limit;
+    }).length;
+  };
+  // 上から底まで 1 画面ずつ降りる。deadline（t0 からの絶対時刻）で打ち切る。
+  const descend = async (deadline) => {
+    let y = window.scrollY || 0;
+    let n = 0;
     total = Math.min(body.scrollHeight || 0, 40000);
-    if (performance.now() - t0 > 9000) { break; }
+    while (step > 0 && y < total - view * 0.6) {
+      y += step;
+      window.scrollTo(0, y);
+      n++;
+      // 固定 220ms を払い切らず、その画面の遅延画像が読み込み終わったら次へ進む
+      // （上限は従来どおり 220ms）。読み込み中の絵が残っている間は待つので画は落ちない。
+      for (let tick = 0; tick < 4; tick++) {
+        await sleep(35);
+        // まだ下に控えている絵は、次の段で画面に入ってから読まれる。ここで
+        // 全画像を待つと、行き先の見えていない絵のために毎段 180ms を払う。
+        const limit = window.scrollY + view * 2;
+        const pending = Array.from(document.images).some((im) => {
+          // src も srcset も無い絵は、サイトの JS がまだ URL を割り当てていない
+          // （実測: Unsplash。スクロールで画面に入ってから React が割り当てる。
+          // complete は真になるので、従来の「読み込み中」判定では素通りし、
+          // 割り当て前の空の img が大量に残った。第10ラウンド）。
+          const unassigned = !im.getAttribute('src') && !im.getAttribute('srcset');
+          if (im.complete && !unassigned) { return false; }
+          const r = im.getBoundingClientRect();
+          if (r.width < 8) { return false; }
+          return r.top + window.scrollY < limit;
+        });
+        if (!pending) { break; }
+      }
+      // 未割当の絵が近くに残っている間は、割り当てが進むか止まるまで
+      // 少し長く待つ（第11ラウンド: Unsplash 型は画面に入ってから React が
+      // データを取りに行き、数百 ms 後に src を割り当てる。従来の 220ms では
+      // 追いつかず、深部のタイルが割り当て前のまま凍った）。
+      let lastNear = -1;
+      let stillNear = 0;
+      for (let tick = 0; tick < 14; tick++) {
+        const near = nearUnassigned();
+        if (near === 0) { break; }
+        if (near === lastNear) { stillNear++; if (stillNear >= 4) { break; } }
+        else { stillNear = 0; lastNear = near; }
+        await sleep(50);
+      }
+      total = Math.min(body.scrollHeight || 0, 40000);
+      if (performance.now() > deadline) { break; }
+    }
+    return n;
+  };
+  let prevUnassigned = countUnassigned();
+  pass += await descend(t0 + 9000);
+  // 未割当の絵が減っている間は、上に戻ってもう一度降り直す。1 巡目で
+  // データ取得が済んだ絵は、2 巡目で割り当てが追いつく（第11ラウンド）。
+  // 全体の上限は 30 秒。減らなければそれ以上は付き合わない。
+  for (let round = 0; round < 2; round++) {
+    const nowUnassigned = countUnassigned();
+    if (nowUnassigned === 0 || nowUnassigned >= prevUnassigned) { break; }
+    prevUnassigned = nowUnassigned;
+    if (performance.now() - t0 > 30000) { break; }
+    window.scrollTo(0, 0);
+    await sleep(120);
+    pass += await descend(Math.min(performance.now() + 9000, t0 + 30000));
   }
   // 1 画面に収まる頁でも、固定ヘッダーの静止だけは見る（操作段の後に
   // ここが唯一の待ち場になるため）。上へ戻す動きは降りたときだけ。
@@ -2315,7 +2366,7 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
     await sleep(100);
     waited += 100;
   }
-  return JSON.stringify({ pass: pass, y: y, waited: waited });
+  return JSON.stringify({ pass: pass, y: window.scrollY || 0, waited: waited, unassigned: countUnassigned() });
 })()"##;
 /// CSS-in-JS（emotion / styled-components 等）は `insertRule` でスタイルシートへ規則を
 /// 差し込むので、`<style>` 要素の本文は空のまま DOM の直列化から消える。
@@ -4578,6 +4629,31 @@ mod tests {
         assert!(
             REVEAL_LAZY_JS.matches("Math.min(body.scrollHeight").count() >= 2,
             "降りる途中で頁の高さを測り直す"
+        );
+    }
+
+    #[test]
+    fn round11_reveal_lazy_repeats_until_unassigned_stops_decreasing() {
+        // 第11ラウンド再現テスト（2026-12-26）: Unsplash 型の頁では、画面に
+        // 入ってから React がデータを取りに行き、数百 ms 後に src を割り当てる。
+        // 1 巡 220ms 待ちでは深部のタイルが割り当て前のまま凍った（実測:
+        // 372 枚中 271 枚が src 無し）。未割当の絵を数え、減っている間は
+        // 降り直すこと。割り当て待ちの追加の待ち場も持つこと。
+        assert!(
+            REVEAL_LAZY_JS.contains("countUnassigned"),
+            "未割当の絵を数える"
+        );
+        assert!(
+            REVEAL_LAZY_JS.contains("nearUnassigned"),
+            "近くの未割当を待つ"
+        );
+        assert!(
+            REVEAL_LAZY_JS.contains("nowUnassigned >= prevUnassigned"),
+            "減らなくなったら降り直しを止める"
+        );
+        assert!(
+            REVEAL_LAZY_JS.contains("30000"),
+            "全体の上限は 30 秒"
         );
     }
 
