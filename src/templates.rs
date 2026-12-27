@@ -459,8 +459,10 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <label><input type='radio' name='mode' value='snapshot' checked> 見た目ごと保存</label>
 <label><input type='radio' name='mode' value='text'> 本文だけ保存</label>
 <label><input type='checkbox' name='async' value='1'> 時間がかかるページ用（受け付けだけ先に返し、完了を待つ）</label>
+<label><input type='checkbox' name='confirm' value='1' required> 作った魚拓は公開され、「最近の魚拓」一覧と全文検索に載ることを理解しました</label>
 </div>
 <p class='g-warn'>削除トークンは、作成直後の完了画面で一度だけ表示されます。魚拓を消す可能性があるなら、ボタンを押す前に控える準備をしてください。紛失すると再発行できず、その魚拓は削除できません。</p>
+<p class='g-warn'>同じURLを30分以内に再取得すると、新しく作らず既存の魚拓が返ります。このとき削除トークンは新規発行されません。削除には、最初にその魚拓を作ったときのトークンが必要です。</p>
 </form>
 <div class='g-notice'><strong>作った魚拓は公開されます。</strong> トップの「最近の魚拓」一覧に載り、全文検索でも見つかります。魚拓のID自体は推測できない乱数ですが、一覧と検索で公開されるので、秘密の保管庫ではありません。一覧に出さない選択肢は今のところありません。公開されて困るページは魚拓しないでください。詳しくは <a href='/rules'>ルールと公開範囲</a> を見てください。</div>
 <div class='g-sec'><h2>最短の使い方</h2>

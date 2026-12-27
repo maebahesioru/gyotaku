@@ -677,6 +677,11 @@ struct FormIn {
     /// 非同期作成のチェックが入ったとき "1"。受け付けだけ返して状態頁へ送る。
     #[serde(default, rename = "async")]
     async_create: String,
+    /// 作成前の確認チェック（トップの作成フォーム）が入ったとき "1"。
+    /// 入っていない送信は受け付けない。ヘッダーの1行フォーム（go=1）は
+    /// 確認欄を置く場所がなく、魚拓頁の帯に公開注記が常時出ているため対象外。
+    #[serde(default)]
+    confirm: String,
 }
 
 /// ヘッダーの1行フォームから来たか（作成頁を挟まず、そのまま魚拓へ送る）。
@@ -690,6 +695,17 @@ async fn create_form(
     headers: HeaderMap,
     Form(f): Form<FormIn>,
 ) -> Response {
+    // 作成前の確認チェック（公開されることの確認）が無い送信は受け付けない。
+    // ヘッダーの1行フォーム（go=1）は対象外（FormIn の confirm の注記参照）。
+    if f.go != "1" && f.confirm != "1" {
+        return page_response(
+            StatusCode::BAD_REQUEST,
+            templates::error(
+                "作成前の確認が必要です",
+                "作った魚拓は公開され、「最近の魚拓」一覧と全文検索に載ります。トップページの作成フォームで、公開されることの確認チェックを入れてから送信してください。",
+            ),
+        );
+    }
     let mode = if f.mode.is_empty() { "snapshot" } else { &f.mode };
     let source = client_source(&headers);
     // 非同期指定: 受け付けだけ返し、自動更新される状態頁へ送る

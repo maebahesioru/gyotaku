@@ -904,7 +904,7 @@ async fn async_form_redirects_to_status_page() {
     let (app, dir) = app().await;
     let port = slow_origin(std::time::Duration::from_secs(3)).await;
     let form = format!(
-        "url={}&async=1",
+        "url={}&async=1&confirm=1",
         urlencoding(&format!("http://127.0.0.1:{port}/slow-form"))
     );
     let (s, h, _) = send(&app, post_form("/archive", &form)).await;
@@ -928,6 +928,60 @@ async fn async_form_redirects_to_status_page() {
     let (s, _, body) = send(&app, get(&loc)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("保存しました"), "{body}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 作成前の確認チェック: トップのフォームには確認チェックと30分再取得の
+/// 警告が常時表示され、チェック無しのフォーム送信は 400 で断る。
+/// ヘッダーの1行フォーム（go=1）は対象外で従来どおり作成できる。
+#[tokio::test]
+async fn form_requires_public_confirmation() {
+    let (app, dir) = app().await;
+
+    // トップ: 確認チェックがあり、30分再取得の警告がフォーム内（実務メモの
+    // details より前）に常時表示されている。
+    let (s, _, body) = send(&app, get("/")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("name='confirm'"), "{body}");
+    let form_part = body.split("<details").next().unwrap_or("");
+    assert!(
+        form_part.contains("削除トークンは新規発行されません"),
+        "フォーム近くに30分再取得の警告が無い: {form_part}"
+    );
+
+    // チェック無しの送信は 400（取得には進まない）。
+    let port = slow_origin(std::time::Duration::ZERO).await;
+    let form = format!(
+        "url={}",
+        urlencoding(&format!("http://127.0.0.1:{port}/plain"))
+    );
+    let (s, _, body) = send(&app, post_form("/archive", &form)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("作成前の確認が必要です"), "{body}");
+
+    // チェック有りなら従来どおり作成できる。
+    let form = format!(
+        "url={}&confirm=1",
+        urlencoding(&format!("http://127.0.0.1:{port}/plain"))
+    );
+    let (s, _, _) = send(&app, post_form("/archive", &form)).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // ヘッダーの1行フォーム（go=1）はチェック無しでも作成でき、魚拓へ送られる。
+    let form = format!(
+        "url={}&go=1",
+        urlencoding(&format!("http://127.0.0.1:{port}/quick"))
+    );
+    let (s, h, _) = send(&app, post_form("/archive", &form)).await;
+    assert_eq!(s, StatusCode::FOUND);
+    let loc = h
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.starts_with("/a/"), "{loc}");
+
     let _ = std::fs::remove_dir_all(dir);
 }
 
