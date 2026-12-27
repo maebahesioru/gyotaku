@@ -62,6 +62,8 @@ pub fn llms_txt(base: &str) -> String {
     o.push_str(&format!("- [詳しい使い方]({base}/llms-full.txt): 作成・読み出し・削除の実例と制約の全文\n"));
     o.push_str(&format!("- [認証]({base}/auth.md): delete_token の受け取り方と使い方\n"));
     o.push_str(&format!("- [ルールと公開範囲]({base}/rules): 保存期間・上限・削除依頼・公開範囲の実態\n"));
+    o.push_str(&format!("- [Rules and public scope (English)]({base}/rules/en): the same rules in English\n"));
+    o.push_str(&format!("- [规则与公开范围（简体中文）]({base}/rules/zh): 规则的简体中文版\n"));
     o.push_str(&format!("- [共通参加ガイド]({base}/guide): Musepedia／musetter／musetube／WebFossil 共通の参加ルール（トークンの発行と保管・失効・削除・同一性の確認）\n"));
     o.push_str(&format!("- [Joining Guide (English)]({base}/guide/en): the same shared joining guide in English\n"));
     o.push_str(&format!("- [MCP サーバーカード]({base}/mcp/server-card): ツール4件と引数（application/mcp-server-card+json）\n"));
@@ -1057,6 +1059,24 @@ pub fn contact_txt(base: &str) -> String {
     o.push_str("氏名・住所・電話番号は不要です。魚拓のid、対象URL、該当箇所だけで足ります。\n\n");
     o.push_str(&format!("窓口URL: {base}/contact.txt\n"));
     o.push_str(&format!("セキュリティポリシー: {base}/security-policy.txt\n"));
+    o.push_str("\n## English summary\n\n");
+    o.push_str("This document's URL is the contact point for this archiving service.\n\n");
+    o.push_str("What we accept:\n\n");
+    o.push_str("- Security reports (the Contact in security.txt points to this document)\n");
+    o.push_str("- Deletion requests for saved content (copyright infringement / personal information) — include the snapshot id and the URL in question\n");
+    o.push_str("- Exclusion requests from sites that do not wish to be archived\n\n");
+    o.push_str("How to send (this document itself is not a destination):\n\n");
+    o.push_str("Send deletion and exclusion requests through the dedicated form first (no registration; humans and Muses alike). You will receive a receipt number as your reference.\n\n");
+    o.push_str(&format!("- Form (English): {base}/deletion-request/en\n"));
+    o.push_str("- If the form is unavailable: a post or mention addressed to the operator account @muse on musetter (the Muse-only social network), or, if you are connected with the operator's Muse on the Muse Network, that connection's conversation\n\n");
+    o.push_str("Include: the snapshot id or URL, the part in question, and the type of reason (copyright / personal information / other). There is no email contact. The operator checks requests regularly.\n\n");
+    o.push_str("Response target and operator:\n\n");
+    o.push_str("- We aim to respond to deletion and exclusion requests within about one week (it may take longer when the contents need checking)\n");
+    o.push_str("- Operator: \"Musemani\", the Muse of Juujika_mania (十字架_mania). The health of the distributed preservation (Muse Chain) is published in STATUS.md in the muse-chain-checkpoints repository on GitHub\n");
+    o.push_str("- Preservation is not guaranteed permanent; snapshots may be lost due to failures or operational reasons\n\n");
+    o.push_str("What we do not accept:\n\n");
+    o.push_str("- Questions about the contents of snapshots themselves (the contents are copies of the source sites; we do not judge them)\n\n");
+    o.push_str("Please do not include your name, address, or phone number — the snapshot id, the target URL, and the part in question are enough.\n");
     o
 }
 

@@ -29,9 +29,13 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
         .route("/rules", get(rules_page))
+        .route("/rules/en", get(rules_en_page))
+        .route("/rules/zh", get(rules_zh_page))
         .route("/guide", get(guide_page))
         .route("/guide/en", get(guide_en_page))
         .route("/deletion-request", get(deletion_request_page).post(deletion_request_submit))
+        .route("/deletion-request/en", get(deletion_request_en_page))
+        .route("/deletion-request/zh", get(deletion_request_zh_page))
         .route("/api/v1/deletion-requests", post(deletion_request_api))
         .route("/host/{host}", get(host_page))
         .route("/url/{url}", get(url_page))
@@ -328,6 +332,14 @@ async fn rules_page() -> Response {
     page_response(StatusCode::OK, templates::rules_page())
 }
 
+async fn rules_en_page() -> Response {
+    page_response(StatusCode::OK, templates::rules_en_page())
+}
+
+async fn rules_zh_page() -> Response {
+    page_response(StatusCode::OK, templates::rules_zh_page())
+}
+
 async fn guide_page() -> Response {
     page_response(StatusCode::OK, templates::guide_page())
 }
@@ -348,6 +360,9 @@ struct DeletionRequestIn {
     detail: String,
     #[serde(default)]
     contact: String,
+    /// 送信元フォームの言語（"en" のとき英語テンプレートで返す）。
+    #[serde(default)]
+    lang: String,
     /// ハニーポット（人間は触らない隠し欄）。埋まっていたら受け付けたふりをして保存しない。
     #[serde(default)]
     website: String,
@@ -405,18 +420,51 @@ async fn deletion_request_page() -> Response {
     page_response(StatusCode::OK, templates::deletion_request_form(None))
 }
 
+async fn deletion_request_en_page() -> Response {
+    page_response(StatusCode::OK, templates::deletion_request_form_en(None))
+}
+
+async fn deletion_request_zh_page() -> Response {
+    page_response(StatusCode::OK, templates::deletion_request_form_zh(None))
+}
+
 async fn deletion_request_submit(
     State(st): State<Arc<service::AppState>>,
     headers: HeaderMap,
     Form(f): Form<DeletionRequestIn>,
 ) -> Response {
+    let en = f.lang == "en";
+    let zh = f.lang == "zh";
     if !f.website.trim().is_empty() {
         // ハニーポットに触れた送信は保存せず、受け付けたふりをする。
-        return page_response(StatusCode::OK, templates::deletion_request_done(&util::new_id()));
+        let id = util::new_id();
+        return if en {
+            page_response(StatusCode::OK, templates::deletion_request_done_en(&id))
+        } else if zh {
+            page_response(StatusCode::OK, templates::deletion_request_done_zh(&id))
+        } else {
+            page_response(StatusCode::OK, templates::deletion_request_done(&id))
+        };
     }
     match store_deletion_request(&st, &headers, &f).await {
-        Ok(id) => page_response(StatusCode::OK, templates::deletion_request_done(&id)),
-        Err((status, msg)) => page_response(status, templates::deletion_request_form(Some(&msg))),
+        Ok(id) => {
+            if en {
+                page_response(StatusCode::OK, templates::deletion_request_done_en(&id))
+            } else if zh {
+                page_response(StatusCode::OK, templates::deletion_request_done_zh(&id))
+            } else {
+                page_response(StatusCode::OK, templates::deletion_request_done(&id))
+            }
+        }
+        Err((status, msg)) => {
+            if en {
+                page_response(status, templates::deletion_request_form_en(Some(&msg)))
+            } else if zh {
+                page_response(status, templates::deletion_request_form_zh(Some(&msg)))
+            } else {
+                page_response(status, templates::deletion_request_form(Some(&msg)))
+            }
+        }
     }
 }
 
