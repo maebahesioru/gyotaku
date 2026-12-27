@@ -261,6 +261,84 @@ pub fn has_unrendered_map_widget(html: &str) -> bool {
     false
 }
 
+/// 大きな iframe を抱える頁かどうか。
+///
+/// SSR 済みで本文が厚い頁は描画段に入らず、sanitize が iframe を丸ごと
+/// 落とすため、埋め込みの中身が無言で欠ける（実測: MDN の iframe 解説頁。
+/// 640x400 と 640x300 のライブサンプル枠が欠落した。2026-12-27 の
+/// レイアウト検証ラウンド）。描画段に入れば cdp::freeze_iframe_frames が
+/// 大きな枠を静止画化して残せるので、面積の大きい枠がある頁は描画対象に
+/// する。広告枠の定型サイズ（300x250・728x90 等）は対象にしない。
+/// 寸法は属性の素の数値だけを見て、CSS で決まる枠は対象外（静的 HTML
+/// からは確かめようがない）。
+pub fn has_large_iframe(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<iframe") {
+        let at = pos + rel;
+        let end = lower[at..]
+            .find('>')
+            .map(|i| at + i)
+            .unwrap_or(lower.len());
+        let tag = &lower[at..end];
+        if let (Some(w), Some(h)) = (attr_px(tag, "width"), attr_px(tag, "height")) {
+            if w >= 400 && h >= 200 {
+                return true;
+            }
+        }
+        pos = end;
+    }
+    false
+}
+
+/// タグ文字列から `name="123"` / `name='123'` / `name=123` の数値属性を拾う。
+fn attr_px(tag: &str, name: &str) -> Option<u32> {
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(name) {
+        let at = from + rel;
+        let rest = &tag[at + name.len()..];
+        let rest = rest.trim_start();
+        if let Some(v) = rest.strip_prefix('=') {
+            let v = v.trim_start().trim_start_matches(['"', '\'']);
+            let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse().ok();
+            }
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+#[cfg(test)]
+mod large_iframe_tests {
+    use super::has_large_iframe;
+
+    #[test]
+    fn mdn_live_sample_frames_need_a_render() {
+        // 実測: MDN の iframe 解説頁のライブサンプル枠。
+        let page = "<html><body><p>text</p>\
+                    <iframe class=\"sample-code-frame\" width=\"640\" height=\"400\" src=\"about:blank\"></iframe>\
+                    <iframe width=\"640\" height=\"300\" src=\"about:blank\"></iframe></body></html>";
+        assert!(has_large_iframe(page));
+    }
+
+    #[test]
+    fn ad_sized_frames_do_not_trigger_a_render() {
+        let page = "<html><body>\
+                    <iframe width=\"300\" height=\"250\" src=\"https://ads.example/x\"></iframe>\
+                    <iframe width=\"728\" height=\"90\" src=\"https://ads.example/y\"></iframe>\
+                    <iframe src=\"https://example.com/no-size\"></iframe></body></html>";
+        assert!(!has_large_iframe(page));
+    }
+
+    #[test]
+    fn youtube_embed_size_triggers_a_render() {
+        let page = "<html><body><iframe width=\"560\" height=\"315\" src=\"https://www.youtube.com/embed/abc\" title=\"v\"></iframe></body></html>";
+        assert!(has_large_iframe(page));
+    }
+}
+
 #[cfg(test)]
 mod map_widget_tests {
     use super::has_unrendered_map_widget;

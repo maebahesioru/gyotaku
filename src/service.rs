@@ -1136,6 +1136,7 @@ async fn render_document(
                 || render::has_unrendered_map_widget(source)
                 || render::has_loading_placeholders(source)
                 || render::has_hidden_text_payload(source)
+                || render::has_large_iframe(source)
                 || render::has_script_gated_content(source)));
     if want_render {
         // 次は素の HTML を待たずに読み始められるよう、このホストを覚えておく。
@@ -1806,6 +1807,79 @@ async fn fetch_all(
                 }
                 Err(e) => {
                     eprintln!("[webfossil] ブラウザでの取り直しも失敗: {} ({e})", req.url);
+                }
+            }
+        }
+    }
+    // レート制限（429）と一時的な上流エラー（502/503/504）は、間隔を空けると
+    // 通ることが多い。素の取得もブラウザ取り直しも即時の再試行なので、制限に
+    // 掛かった素材はそのまま欠落していた（実測: MediaWiki のサムネイルは
+    // 並列取得のバーストで 429 が混ざり、札幌市の頁で 366 枚中 11 枚が無言で
+    // 欠けた。2026-12-27 のレイアウト検証ラウンド）。制限系の失敗だけを
+    // 対象に、間隔を空けて最大 3 回まで並列で取り直す。件数の上限は
+    // ブラウザ取り直しの画像上限に合わせ、待ち時間は制限が続く時だけ
+    // 払うので、通常の作成は遅くならない。
+    for delay_ms in [3_000u64, 8_000, 20_000] {
+        let targets: Vec<(usize, sanitize::ResourceRequest)> = done
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, req, res))| {
+                matches!(
+                    req.kind,
+                    ResourceKind::Image | ResourceKind::Style | ResourceKind::Font
+                ) && matches!(res, Err(e) if matches!(
+                    e.downcast_ref::<fetch::Refused>().map(|r| r.status),
+                    Some(429 | 502 | 503 | 504)
+                ))
+            })
+            .map(|(i, (_, req, _))| (i, req.clone()))
+            .take(64)
+            .collect();
+        if targets.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        // http と cookies/referer は上の並列取得クロージャへ move 済みなので、
+        // 呼び出し時の引数から取り直す。
+        let http = state.http.clone();
+        let cookies_vec: Option<Vec<fetch::CookiePair>> = cookies.map(|c| c.to_vec());
+        let referer_str: Option<String> = referer.map(|r| r.to_string());
+        let mut retried = futures::stream::iter(targets.into_iter().map(|(i, req)| {
+            let http = http.clone();
+            let cookies_item = cookies_vec.clone();
+            let referer_item = referer_str.clone();
+            async move {
+                let retry = match &cookies_item {
+                    Some(cs) if req.kind == ResourceKind::Image => {
+                        http.get_typed(&req.url, fetch::MAX_RESOURCE, Some(cs), referer_item.as_deref(), fetch::IMAGE_ACCEPT).await
+                    }
+                    Some(cs) => {
+                        http.get_with_cookies(&req.url, fetch::MAX_RESOURCE, cs, referer_item.as_deref()).await
+                    }
+                    None if req.kind == ResourceKind::Image => {
+                        http.get_typed(&req.url, fetch::MAX_RESOURCE, None, referer_item.as_deref(), fetch::IMAGE_ACCEPT).await
+                    }
+                    None => http.get(&req.url, fetch::MAX_RESOURCE, referer_item.as_deref()).await,
+                };
+                (i, req, retry)
+            }
+        }))
+        .buffer_unordered(resource_concurrency())
+        .collect::<Vec<_>>()
+        .await;
+        for (i, req, retry) in retried.drain(..) {
+            match retry {
+                Ok(f) => {
+                    eprintln!(
+                        "[webfossil] 制限で失敗した素材を間隔を空けて取り直しました: {} ({}B)",
+                        req.url,
+                        f.body.len()
+                    );
+                    done[i].2 = Ok(f);
+                }
+                Err(e) => {
+                    eprintln!("[webfossil] 間隔を空けた取り直しも失敗: {} ({e})", req.url);
+                    done[i].2 = Err(e);
                 }
             }
         }
