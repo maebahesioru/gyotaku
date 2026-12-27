@@ -519,7 +519,7 @@ impl Db {
                 let matched = {
                     let m = format!("\"{}\"", q.replace('"', "\"\""));
                     let mut st = conn.prepare(
-                        "SELECT a.data, snippet(archive_fts, 4, '<<', '>>', '…', 24)
+                        "SELECT a.data, snippet(archive_fts, 4, '<<', '>>', '…', 40)
                          FROM archive_fts JOIN archives a ON a.id = archive_fts.id
                          WHERE archive_fts MATCH ?1
                          ORDER BY rank LIMIT ?2 OFFSET ?3",
@@ -624,13 +624,40 @@ impl Db {
     }
 }
 
+/// スニペットの端（…の側）で英単語が途中で切れていたら、近い空白まで後退させる。
+/// 日本語は空白で区切らないのでそのままにする。
+fn tidy_snippet(s: &str) -> String {
+    let mut t = s.trim().to_string();
+    if t.starts_with('…') {
+        let rest = &t['…'.len_utf8()..];
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if let Some(pos) = rest.find(char::is_whitespace) {
+                if pos <= 40 {
+                    t = format!("…{}", rest[pos..].trim_start());
+                }
+            }
+        }
+    }
+    if t.ends_with('…') {
+        let body = &t[..t.len() - '…'.len_utf8()];
+        if body.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            if let Some(pos) = body.rfind(char::is_whitespace) {
+                if body.len() - pos <= 40 {
+                    t = format!("{}…", body[..pos].trim_end());
+                }
+            }
+        }
+    }
+    t
+}
+
 fn hits_from_rows(rows: Vec<(String, String)>) -> Vec<SearchHit> {
     let mut out = Vec::with_capacity(rows.len());
     for (data, snippet) in rows {
         if let Ok(meta) = serde_json::from_str::<ArchiveMeta>(&data) {
             out.push(SearchHit {
                 meta,
-                snippet: snippet.trim().to_string(),
+                snippet: tidy_snippet(&snippet),
             });
         }
     }

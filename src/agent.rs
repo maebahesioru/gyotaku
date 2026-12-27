@@ -54,10 +54,12 @@ pub fn llms_txt(base: &str) -> String {
     o.push_str("> Webページの現在の見た目を取得して保存する読み取り専用アーカイブ。保存した複製から外部への通信は遮断され、依頼元のIP・User-Agent・Refererは保存しない。\n\n");
     o.push_str("使い方: POST /api/v1/archives に {\"url\":\"https://example.com\"} を送ると id と delete_token が返る。読むのは GET /a/{id}（HTML）・/a/{id}/markdown・/a/{id}/text、消すのは DELETE /api/v1/archives/{id} に Authorization: Bearer <delete_token>。エージェントからは MCP (POST /mcp) と A2A (POST /a2a) も使える。作成に時間がかかるページは {\"url\":\"…\",\"async\":true}（または Prefer: respond-async）で受け付けだけを 202 で受け取り、GET /api/v1/jobs/{job_id} で完了を確認する。\n\n");
     o.push_str("制約: 対象は http/https のHTMLのみでJavaScriptは実行しない。本文 8MiB、素材 512点・計64MiBまで（1点あたり8MiBまで）。delete_token は作成時の応答にしか現れず、サーバは SHA-256 だけを保存する。保存した複製は noindex, nofollow。\n\n");
+    o.push_str("公開範囲: 作った魚拓は公開で、トップの最近一覧と全文検索に出る。ID自体は推測できない乱数だが秘密保管庫ではない。一覧に出さない選択肢はない。ルールの全文は /rules。作成のレート制限は現在なし。本文をテキストで読む正式経路は GET /a/{id}/text（認証不要、素のクライアント可）。\n\n");
     o.push_str("## ドキュメント\n\n");
     o.push_str(&format!("- [OpenAPI 3.1]({base}/openapi.json): 全エンドポイントの入出力定義\n"));
     o.push_str(&format!("- [詳しい使い方]({base}/llms-full.txt): 作成・読み出し・削除の実例と制約の全文\n"));
     o.push_str(&format!("- [認証]({base}/auth.md): delete_token の受け取り方と使い方\n"));
+    o.push_str(&format!("- [ルールと公開範囲]({base}/rules): 保存期間・上限・削除依頼・公開範囲の実態\n"));
     o.push_str(&format!("- [MCP サーバーカード]({base}/mcp/server-card): ツール4件と引数（application/mcp-server-card+json）\n"));
     o.push_str(&format!("- [A2A エージェントカード]({base}/.well-known/agent-card.json): message/send の使い方\n"));
     o.push_str(&format!("- [エージェントスキル]({base}/.well-known/agent-skills/index.json): 手順をまとめた SKILL.md の目録\n"));
@@ -330,6 +332,10 @@ pub fn auth_md(base: &str) -> String {
     o.push_str(&format!("| provisioning | {base}/api/v1/archives （作成がそのまま発行） |\n"));
     o.push_str(&format!("| claim_uri | {base}/auth.md#delete-token （トークンは作成応答で受け取る） |\n"));
     o.push_str(&format!("| revocation | DELETE {base}/api/v1/archives/{{id}} を実行すると資格情報も消える |\n\n"));
+    o.push_str("## テキストで読む（エージェント向け正式経路）\n\n");
+    o.push_str("- 魚拓の本文は GET /a/{id}/text（プレーンテキスト）か GET /a/{id}/markdown（Markdown）で読むのが正式な経路。どちらも認証不要\n");
+    o.push_str("- ブラウザは不要。curl や Python urllib のような素のクライアントでそのまま取得できる。User-Agent による制限はなく、素のUAでも 403 にならない（2026-12-27 実測）\n");
+    o.push_str("- GET /a/{id} に Accept: text/plain か Accept: text/markdown を付けても同じ内容が返る\n\n");
     o.push_str("## delete_token の扱い\n\n");
     o.push_str("- 32バイトの乱数をbase64urlで表現した文字列。作成応答の delete_token に一度だけ入る\n");
     o.push_str("- サーバは SHA-256 の16進だけを保存し、原文は保存しない。再発行はできない\n");

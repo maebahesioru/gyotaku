@@ -2248,9 +2248,9 @@ fn render_prefix(meta: &ArchiveMeta, base: &str, root_style: &str) -> String {
         ));
     }
     o.push_str("<nav class=\"g-nav\">");
-    o.push_str(&format!("<a href=\"/a/{0}\" class=\"on\">HP</a>", meta.id));
-    o.push_str(&format!("<a href=\"/a/{0}/markdown\">MD</a>", meta.id));
-    o.push_str(&format!("<a href=\"/a/{0}/text\">TXT</a>", meta.id));
+    o.push_str(&format!("<a href=\"/a/{0}\" class=\"on\" title=\"保存したページ本体（見た目ごと保存したHTML）\">HP</a>", meta.id));
+    o.push_str(&format!("<a href=\"/a/{0}/markdown\" title=\"本文のMarkdown版\">MD</a>", meta.id));
+    o.push_str(&format!("<a href=\"/a/{0}/text\" title=\"本文のプレーンテキスト版（機械読み取り用）\">TXT</a>", meta.id));
     if !meta.host.trim().is_empty() {
         o.push_str(&format!(
             "<a href=\"/host/{}\">同じサイト</a>",
@@ -2276,8 +2276,11 @@ fn render_prefix(meta: &ArchiveMeta, base: &str, root_style: &str) -> String {
     ));
     o.push_str(&format!("<span>{}</span><span class=\"g-dot\"></span>", util::format_bytes(meta.size)));
     o.push_str(&format!("<span>{}点の素材</span>", meta.resource_count));
+    o.push_str(&format!("<span class=\"g-dot\"></span><span>HTTP {}</span>", meta.status));
+    let mode_label = if meta.mode == "text" { "本文だけ保存" } else { "見た目ごと保存" };
+    o.push_str(&format!("<span class=\"g-dot\"></span><span>{mode_label}</span>"));
     o.push_str("</div></header>");
-    o.push_str("<div class=\"g-note\">この複製は取得時点の見た目を保存したものです。元サイトとは内容が異なる場合があります。");
+    o.push_str("<div class=\"g-note\">この複製は取得時点の見た目を保存したものです。元サイトとは内容が異なる場合があります。魚拓の中のリンクを押すと、魚拓の外（原本サイト）へ移動します。");
     o.push_str(&format!(
         "<a href=\"{final_url}\" rel=\"noopener noreferrer nofollow\" target=\"_blank\">原本</a>"
     ));

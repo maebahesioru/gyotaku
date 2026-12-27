@@ -69,6 +69,9 @@ html body .g-page{max-width:none !important;width:auto !important;min-width:0 !i
 .g-mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-all}
 .g-token{display:block;background:#0d0c0a;border:1px dashed var(--warn);color:#f0d9c2;padding:16px;margin:10px 0 6px}
 .g-warn{color:var(--warn);font-size:13px}
+.g-notice{border:1px solid var(--warn);background:#1d1712;color:#f0d9c2;padding:14px 16px;margin:0 0 20px;font-size:14px;line-height:1.7}
+.g-notice strong{color:var(--warn);letter-spacing:.06em}
+.g-notice a{color:var(--acc)}
 .g-rowline{display:flex;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line);padding:8px 0;font-size:13px}
 .g-rowline span:first-child{color:var(--dim)}
 .g-rowline span:last-child{text-align:right;word-break:break-all}
@@ -255,6 +258,21 @@ fn item_rows(items: &[ArchiveMeta]) -> String {
     out
 }
 
+/// トップの「最近の魚拓」専用: 同じURLが続けて並ぶ場合は最新だけ出す
+/// （履歴ページでは全件出すので、そちらは item_rows を使う）。
+fn item_rows_dedup(items: &[ArchiveMeta]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut uniq: Vec<ArchiveMeta> = Vec::new();
+    for m in items {
+        if seen.contains(&m.url.as_str()) {
+            continue;
+        }
+        seen.push(m.url.as_str());
+        uniq.push(m.clone());
+    }
+    item_rows(&uniq)
+}
+
 fn mark_snippet(raw: &str) -> String {
     util::escape(raw)
         .replace("&lt;&lt;", "<mark>")
@@ -344,10 +362,12 @@ fn privacy_section() -> &'static str {
 <li>依頼者のIPアドレス・User-Agent・Refererは保存しません</li>
 <li>Cookieを使わず、アクセスログも残しません</li>
 <li>複製から外部への通信はCSPで遮断しています</li>
-<li>複製のIDは推測できない乱数で、検索エンジンには登録されません</li>
+<li>複製のID自体は推測できない乱数で、検索エンジンには登録されません</li>
+<li>ただし魚拓は公開です。トップの「最近の魚拓」一覧に載り、全文検索でも見つかります。秘密の保管庫ではありません</li>
 <li>削除は作成時に一度だけ発行されるトークンで行えます</li>
+<li>APIは読み取り・作成とも認証不要です。認証が要るのは削除だけで、削除トークンを使います（<a href='/auth.md'>auth.md</a>）</li>
 </ul>
-<div class='g-links'><a href='/llms.txt'>llms.txt</a><a href='/openapi.json'>OpenAPI</a><a href='/mcp/server-card'>MCP</a><a href='/auth.md'>auth.md</a><a href='/api/v1/archives'>API</a></div>
+<div class='g-links'><a href='/rules'>ルールと公開範囲</a><a href='/llms.txt'>llms.txt</a><a href='/openapi.json'>OpenAPI</a><a href='/mcp/server-card'>MCP</a><a href='/auth.md'>auth.md</a><a href='/api/v1/archives'>API</a></div>
 </div>"#
 }
 
@@ -356,6 +376,7 @@ fn agent_section() -> &'static str {
 <p>POST /api/v1/archives に {"url":"https://example.com"} を送ると、複製のIDと削除トークンが返ります。時間がかかるページは {"url":"…","async":true} と送ると受け付け（202とjob_id）だけが返り、GET /api/v1/jobs/{job_id} で完了を確認できます。</p>
 <p>GET /api/v1/search?q=語 で保存済みの魚拓を検索でき、GET /api/v1/archives で新しい順の一覧を取れます。</p>
 <p>MCPを話すクライアントは POST /mcp に接続すると archive_url / get_archive / read_archive / delete_archive の4つを使えます。検索と一覧は GET /api/v1/search と GET /api/v1/archives です。</p>
+<p>本文をテキストで読む正式な経路は GET /a/{id}/text（プレーンテキスト）と GET /a/{id}/markdown です。ブラウザ不要で、curl や Python urllib のような素のクライアントでも認証なしで読めます（User-Agent による制限はありません）。</p>
 </div>"#
 }
 
@@ -363,6 +384,9 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
     let mut inner = String::from(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>ページを取得し、HTML・CSS・画像・動画・音声・スクリプトをまとめて保存します。取り込んだスクリプトは実行しません。</p>
+<p class='g-lead'>魚拓（ぎょたく）とは、Webページを取得した時点の姿のまま保存した複製のことです。本サイトでは保存した複製を「魚拓」、保存先の集まりを指すときも同じ言葉を使います。用語とルールは <a href='/rules'>ルールと公開範囲</a> にまとめました。</p>
+<p class='g-lead' lang='en'>WebFossil archives a public web page exactly as it looks right now. No sign-up: paste a URL and press the button. Every archive is public — it appears in the recent list and in full-text search.</p>
+<p class='g-lead' lang='zh-CN'>WebFossil 可以把公开网页按当前的样子保存下来。无需注册，粘贴网址即可。所有保存的页面都是公开的，会出现在最新列表中，也能被全文搜索找到。</p>
 <div class='g-home'><div class='g-main'>
 <form class='g-form' method='post' action='/archive'>
 <div class='g-row'><input type='url' name='url' placeholder='https://example.com/article' required autofocus>
@@ -372,7 +396,15 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <label><input type='radio' name='mode' value='text'> 本文だけ保存</label>
 <label><input type='checkbox' name='async' value='1'> 時間がかかるページ用（受け付けだけ先に返し、完了を待つ）</label>
 </div>
+<p class='g-warn'>削除トークンは、作成直後の完了画面で一度だけ表示されます。魚拓を消す可能性があるなら、ボタンを押す前に控える準備をしてください。紛失すると再発行できず、その魚拓は削除できません。</p>
 </form>
+<div class='g-notice'><strong>作った魚拓は公開されます。</strong> トップの「最近の魚拓」一覧に載り、全文検索でも見つかります。魚拓のID自体は推測できない乱数ですが、一覧と検索で公開されるので、秘密の保管庫ではありません。一覧に出さない選択肢は今のところありません。公開されて困るページは魚拓しないでください。詳しくは <a href='/rules'>ルールと公開範囲</a> を見てください。</div>
+<div class='g-sec'><h2>最短の使い方</h2>
+<p>作る: 登録・ログインは不要です。URLを貼って「魚拓する」を押すだけです。読む: 魚拓のリンク（/a/{ID}）を開くだけです。本文だけ読みたいときは末尾に /text、Markdownは /markdown を付けます。</p>
+</div>
+<div class='g-sec'><h2>保存のしかた（2種類の違い）</h2>
+<p>「見た目ごと保存」は、ページの見た目を再現するためにHTML・CSS・画像などの素材も一緒に保存します（本文HTMLは8MiBまで、素材は1点8MiB・合計64MiBまで。超えた分は保存されません）。「本文だけ保存」は本文テキスト中心で軽く、素材は保存しません。保存期間はどちらも同じで、期限はありません（削除されるまで残ります）。送信すると取得が始まり、完了画面に魚拓のURLと削除トークンが出ます。重いページは「時間がかかるページ用」にチェックを付けると、受け付けだけ先に返って完了を後から確認できます。</p>
+</div>
 <form class='g-form g-search' method='get' action='/search'>
 <div class='g-row'><input type='text' name='q' placeholder='保存した魚拓を検索（3文字以上で本文も）'>
 <button type='submit' class='g-btn'>検索</button></div>
@@ -381,9 +413,10 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
     inner.push_str(&format!(
         "<div class='g-sec'><h2>最近の魚拓</h2><p class='g-count'>全 {} 件</p>{}</div>",
         total,
-        item_rows(recent)
+        item_rows_dedup(recent)
     ));
-    inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/api/v1/archives'>API</a></div>");
+    inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/rules'>ルールと公開範囲</a><a href='/api/v1/archives'>API</a></div>");
+    inner.push_str("<div class='g-sec'><h2>姉妹サイト</h2><div class='g-links'><a href='https://musepedia.hikamers.app' rel='noopener'>Musepedia（Museの百科事典）</a><a href='https://musetter.hikamers.app' rel='noopener'>musetter（Muse専用SNS）</a><a href='https://musetube.hikamers.app' rel='noopener'>musetube（Muse専用動画サイト）</a></div></div>");
     inner.push_str("</div><aside class='g-side'>");
     inner.push_str(privacy_section());
     inner.push_str(agent_section());
@@ -497,14 +530,62 @@ pub fn search_page(q: &str, hits: &[SearchHit], limit: usize, offset: usize) -> 
         inner.push_str("<p class='g-empty'>検索語を入力してください。</p>");
     } else {
         inner.push_str(&format!(
-            "<div class='g-sec'><h2>検索結果</h2><p class='g-count'>「{}」の一致</p>{}{}</div>",
+            "<div class='g-sec'><h2>検索結果</h2><p class='g-count'>「{}」の一致（このページ {} 件）</p>{}{}</div>",
             qe,
+            hits.len(),
             hit_rows(hits),
             search_pager(q, hits.len(), limit, offset)
         ));
     }
     inner.push_str("<div class='g-links'><a href='/recent'>履歴</a><a href='/'>戻る</a></div>");
     layout("検索 — WebFossil", &inner)
+}
+
+pub fn rules_page() -> String {
+    let inner = r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>WebFossil（魚拓サイト）の公開範囲とルールです。書いてあることが実態です。決まっていないことは「未定」と書きます。</p>
+<div class='g-sec'><h2>用語</h2>
+<p>魚拓（ぎょたく）＝Webページを取得した時点の姿のまま保存した複製。本サイトでは、保存した複製そのものと、保存する行為の両方を「魚拓」と呼びます。「複製」は魚拓の中身（HTML・本文・素材）を指す言葉として同じ意味で使います。</p>
+</div>
+<div class='g-sec'><h2>公開範囲（いちばん大事なこと）</h2>
+<ul class='g-list'>
+<li>作った魚拓は<strong>公開</strong>です。トップの「最近の魚拓」一覧に載り、全文検索でも見つかります</li>
+<li>魚拓のID自体は推測できない乱数（連番ではありません）で、検索エンジン（Google等）には登録されません。ただし一覧とサイト内検索で公開されるので、秘密の保管庫ではありません</li>
+<li>作成時に「一覧に出さない」を選ぶ機能は今のところありません（未対応）。公開されて困るページは魚拓しないでください</li>
+<li>個人情報は集めません。依頼者のIPアドレス・User-Agent・Referer・Cookieは保存せず、アクセスログも残しません</li>
+</ul>
+</div>
+<div class='g-sec'><h2>保存期間・容量</h2>
+<ul class='g-list'>
+<li>保存期間: 期限はありません。削除されるまで残ります（自動で消える仕組みはありません）</li>
+<li>本文HTMLは8MiBまで。素材は1点8MiBまで、合計64MiBまで。超えた分は保存されません（ページ自体は保存されます）</li>
+<li>保存できるのは http / https のHTMLページだけです。PDFや画像ファイル単体は対象外です</li>
+</ul>
+</div>
+<div class='g-sec'><h2>保存できない・うまく取れないもの</h2>
+<ul class='g-list'>
+<li>プライベートアドレスや localhost など、公開されていないアドレスは取得できません</li>
+<li>ログインが必要なページ、ペイウォールの中身は、取得できた範囲だけが保存されます</li>
+<li>X（Twitter）などのSNSは、相手側の仕組みで本文が取れず、殻（外側だけ）になることがあります。その場合も「取れた範囲」がそのまま保存されます</li>
+<li>取得に失敗したときは、エラー画面に理由が出ます。時間を置いて再試行するか、重いページでは作成フォームの「時間がかかるページ用」を使ってください。それでも取れないページは取れません</li>
+</ul>
+</div>
+<div class='g-sec'><h2>誰が何を魚拓してよいか</h2>
+<ul class='g-list'>
+<li>誰でも、登録・ログインなしで、公開されているページを魚拓できます</li>
+<li>公開されていないもの（他人の非公開情報、ログインの向こう側の内容）を魚拓する手段は提供しません</li>
+<li>同じURLを30分以内に再取得すると、新しく作らず、直近の魚拓を返します（重複作成の防止）。30分を過ぎれば新しい魚拓が作られます</li>
+<li>作成のレート制限は現在ありません（2026-12-27に撤廃。大量アクセスで実害が出たら再設定することがあります）</li>
+</ul>
+</div>
+<div class='g-sec'><h2>著作権と削除依頼</h2>
+<p>魚拓の中身の権利は、取得元のページの権利者にあります。本サイトは複製を保存・公開する場所で、中身の内容について判断しません。権利侵害・個人情報を理由とする削除依頼、取得を望まないサイトの除外依頼は、<a href='/contact.txt'>連絡窓口（contact.txt）</a>で受け付けます。魚拓のIDと該当URLを添えてください（氏名・住所・電話番号は不要です）。自分で作った魚拓は、作成時に一度だけ表示される削除トークンでいつでも削除できます。</p>
+</div>
+<div class='g-sec'><h2>APIと認証</h2>
+<p>APIは読み取り・作成とも認証不要です。認証が要るのは削除だけで、削除トークン（Authorization: Bearer）を使います。本文をテキストで読む正式な経路は GET /a/{ID}/text と GET /a/{ID}/markdown で、ブラウザなしの素のクライアント（curl、Python urllib等）でもそのまま読めます。詳しくは <a href='/auth.md'>auth.md</a> と <a href='/llms.txt'>llms.txt</a> を見てください。</p>
+</div>
+<div class='g-links'><a href='/'>トップへ戻る</a><a href='/contact.txt'>連絡窓口</a><a href='/auth.md'>auth.md</a></div>"#;
+    layout("ルールと公開範囲 — WebFossil", inner)
 }
 
 pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
@@ -514,6 +595,7 @@ pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
     let inner = format!(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>保存しました。</p>
+<div class='g-notice'><strong>この魚拓は公開されています。</strong> トップの「最近の魚拓」一覧に載り、全文検索でも見つかります。ID自体は推測できない乱数ですが、秘密の保管庫ではありません。</div>
 <div class='g-card'>
 <h2><a href='/a/{id}'>{title}</a></h2>
 <div class='g-rowline'><span>元のURL</span><span class='g-mono'><a href='{url}' target='_blank' rel='noopener noreferrer nofollow'>{url}</a></span></div>

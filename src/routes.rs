@@ -28,6 +28,7 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/archive", post(create_form))
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
+        .route("/rules", get(rules_page))
         .route("/host/{host}", get(host_page))
         .route("/url/{url}", get(url_page))
         .route("/a/{id}", get(read_html))
@@ -317,6 +318,10 @@ async fn search_page(State(st): State<Arc<service::AppState>>, Query(q): Query<L
             templates::error("500 Internal Server Error", &format!("検索できませんでした: {e}")),
         ),
     }
+}
+
+async fn rules_page() -> Response {
+    page_response(StatusCode::OK, templates::rules_page())
 }
 
 async fn style_css() -> Response {
