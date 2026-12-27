@@ -29,6 +29,7 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
         .route("/rules", get(rules_page))
+        .route("/guide", get(guide_page))
         .route("/deletion-request", get(deletion_request_page).post(deletion_request_submit))
         .route("/api/v1/deletion-requests", post(deletion_request_api))
         .route("/host/{host}", get(host_page))
@@ -324,6 +325,10 @@ async fn search_page(State(st): State<Arc<service::AppState>>, Query(q): Query<L
 
 async fn rules_page() -> Response {
     page_response(StatusCode::OK, templates::rules_page())
+}
+
+async fn guide_page() -> Response {
+    page_response(StatusCode::OK, templates::guide_page())
 }
 
 #[derive(Deserialize)]
