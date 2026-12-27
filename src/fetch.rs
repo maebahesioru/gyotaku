@@ -57,6 +57,15 @@ pub struct Fetched {
     pub body: Bytes,
 }
 
+/// 頁取得で送る Accept（従来どおり HTML を優先する）。
+const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// 画像素材で送る Accept。ブラウザが <img> の取得で送るものに合わせる。
+/// HTML を優先する Accept のままだと、内容交渉をする CDN（Imgur 等）が
+/// 画像の代わりに HTML の閲覧頁へ飛ばし、その頁が「画像」として保存されて
+/// 壊れた絵になる（第18ラウンド実測: i.imgur.com が 200 text/html を返した）。
+pub const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+
 /// 拡張（ログイン中のブラウザ）から渡される cookie 1点。
 /// 素材取得のその場限りで使い、保存もログ出力もしない。
 #[derive(Clone)]
@@ -149,7 +158,7 @@ impl HttpClient {
         limit: usize,
         referer: Option<&str>,
     ) -> Result<Fetched> {
-        self.get_inner(url, limit, None, referer).await
+        self.get_inner(url, limit, None, referer, PAGE_ACCEPT).await
     }
 
     /// 素材取得用。ボランティア拡張が渡した cookie を、この取得の間だけ使う。
@@ -161,7 +170,20 @@ impl HttpClient {
         cookies: &[CookiePair],
         referer: Option<&str>,
     ) -> Result<Fetched> {
-        self.get_inner(url, limit, Some(cookies), referer).await
+        self.get_inner(url, limit, Some(cookies), referer, PAGE_ACCEPT).await
+    }
+
+    /// 素材取得用。送る Accept を呼び出し側が選ぶ版。
+    /// 画像は IMAGE_ACCEPT で頼む（理由は定数のコメント参照）。
+    pub async fn get_typed(
+        &self,
+        url: &Url,
+        limit: usize,
+        cookies: Option<&[CookiePair]>,
+        referer: Option<&str>,
+        accept: &str,
+    ) -> Result<Fetched> {
+        self.get_inner(url, limit, cookies, referer, accept).await
     }
 
     async fn get_inner(
@@ -170,10 +192,11 @@ impl HttpClient {
         limit: usize,
         cookies: Option<&[CookiePair]>,
         referer: Option<&str>,
+        accept: &str,
     ) -> Result<Fetched> {
         let mut current = url.clone();
         for hop in 0..=MAX_REDIRECTS {
-            let once = self.once(&current, limit, cookies, referer).await?;
+            let once = self.once(&current, limit, cookies, referer, accept).await?;
             if once.status.is_redirection() {
                 if hop == MAX_REDIRECTS {
                     bail!("too many redirects");
@@ -209,6 +232,7 @@ impl HttpClient {
         limit: usize,
         cookies: Option<&[CookiePair]>,
         referer: Option<&str>,
+        accept: &str,
     ) -> Result<Once> {
         validate_url(url)?;
         let host = url.host_str().context("missing host")?.to_string();
@@ -218,10 +242,7 @@ impl HttpClient {
 
         let mut req = client
             .get(url.clone())
-            .header(
-                reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
+            .header(reqwest::header::ACCEPT, accept)
             .header(reqwest::header::ACCEPT_LANGUAGE, "ja,en;q=0.7");
         if let Some(cookies) = cookies {
             if let Some(value) = cookie_header(url, cookies) {

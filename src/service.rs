@@ -1680,6 +1680,34 @@ async fn prefetch_resources(
     out
 }
 
+/// 画像として頼んだ素材に HTML の頁が返ってきていないか。
+/// Content-Type が text/html のときと、型が付いていなくても本文の頭が
+/// HTML の宣言で始まるときを「頁が返った」とみなす。SVG は <svg や <?xml で
+/// 始まるので巻き込まない。
+fn image_got_html(req: &sanitize::ResourceRequest, res: &Result<fetch::Fetched>) -> bool {
+    if req.kind != ResourceKind::Image {
+        return false;
+    }
+    let Ok(f) = res else {
+        return false;
+    };
+    if f.content_type.to_ascii_lowercase().contains("text/html") {
+        return true;
+    }
+    // 本文の頭はバイト列で見る（画像のバイナリを文字列化すると境界で壊れる）。
+    let head = &f.body[..f.body.len().min(512)];
+    let mut i = 0;
+    if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    while i < head.len() && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    let rest = &head[i..];
+    rest.len() >= 5
+        && (rest[..5].eq_ignore_ascii_case(b"<!doc") || rest[..5].eq_ignore_ascii_case(b"<html"))
+}
+
 /// 素材を並列取得する。並列数は RESOURCE_CONCURRENCY まで、結果は要求順に戻す。
 async fn fetch_all(
     state: &Arc<AppState>,
@@ -1697,8 +1725,13 @@ async fn fetch_all(
         let referer_item = referer_owned.clone();
         async move {
             let t_item = Instant::now();
+            // 画像は画像用の Accept で頼む。HTML 優先の Accept だと、内容交渉を
+            // する CDN が画像でなく HTML の頁を返し、壊れた絵として保存される
+            // （第18ラウンド実測: Imgur）。fetch::IMAGE_ACCEPT のコメント参照。
             let fetched_res = match &cookies_item {
+                Some(cs) if req.kind == ResourceKind::Image => http.get_typed(&req.url, fetch::MAX_RESOURCE, Some(cs), referer_item.as_deref(), fetch::IMAGE_ACCEPT).await,
                 Some(cs) => http.get_with_cookies(&req.url, fetch::MAX_RESOURCE, cs, referer_item.as_deref()).await,
+                None if req.kind == ResourceKind::Image => http.get_typed(&req.url, fetch::MAX_RESOURCE, None, referer_item.as_deref(), fetch::IMAGE_ACCEPT).await,
                 None => http.get(&req.url, fetch::MAX_RESOURCE, referer_item.as_deref()).await,
             };
             let ms_item = t_item.elapsed().as_millis() as u64;
@@ -1724,7 +1757,10 @@ async fn fetch_all(
     let mut image_retries = 0usize;
     for pass in 0..2 {
         for (_, req, res) in done.iter_mut() {
-            if res.is_ok() {
+            // 画像として頼んだのに HTML の頁が返ってきた分は、取得は成功でも
+            // 中身が違うので失敗と同じ扱いにし、ブラウザ取り直しの対象にする
+            // （Accept を画像用にしても頁を返す CDN への二重の備え。第18ラウンド）。
+            if res.is_ok() && !image_got_html(req, res) {
                 continue;
             }
             if matches!(res, Err(e) if format!("{e:?}").contains("response exceeds")) {
@@ -2658,8 +2694,8 @@ pub async fn verify_data(data: &std::path::Path, db: &Db, deep: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_rewrites, document_class_attr, is_cdp_disconnect, prefer, rate_decision,
-        CREATE_RATE_DAILY, CREATE_RATE_HOURLY,
+        apply_rewrites, document_class_attr, image_got_html, is_cdp_disconnect, prefer,
+        rate_decision, CREATE_RATE_DAILY, CREATE_RATE_HOURLY,
     };
     use kuchiki::traits::TendrilSink;
     use reqwest::Url;
@@ -2678,6 +2714,58 @@ mod tests {
         // 予算切れ等の通常の失敗は切断にしない。
         let timeout = anyhow::Error::msg("描画の予算を超えました");
         assert!(!is_cdp_disconnect(&timeout));
+    }
+
+    #[test]
+    fn round18_image_got_html_detects_negotiated_pages() {
+        // 第18ラウンド再現テスト（2026-12-27）: 内容交渉をする CDN は、画像の
+        // URL に対して HTML の閲覧頁を 200 で返す（実測: Imgur）。画像として
+        // 頼んだのに頁が返った分を検出し、ブラウザ取り直しに回すこと。
+        use crate::sanitize::ResourceKind;
+        use crate::{fetch, sanitize};
+        let req = |kind| sanitize::ResourceRequest {
+            url: Url::parse("https://i.imgur.com/example.jpg").unwrap(),
+            kind,
+            primary: false,
+        };
+        let got = |content_type: &str, body: &[u8]| {
+            Ok(fetch::Fetched {
+                final_url: Url::parse("https://imgur.com/example").unwrap(),
+                status: 200,
+                content_type: content_type.to_string(),
+                body: bytes::Bytes::from(body.to_vec()),
+            })
+        };
+        // 型が text/html なら頁。
+        assert!(image_got_html(
+            &req(ResourceKind::Image),
+            &got("text/html; charset=utf-8", b"whatever")
+        ));
+        // 型が付いていなくても、本文の頭が HTML なら頁。
+        assert!(image_got_html(
+            &req(ResourceKind::Image),
+            &got("", b"<!DOCTYPE html><html><body>page</body></html>")
+        ));
+        assert!(image_got_html(
+            &req(ResourceKind::Image),
+            &got("application/octet-stream", b"  <html lang=\"en\">")
+        ));
+        // 本物の画像と SVG は頁ではない。
+        assert!(!image_got_html(
+            &req(ResourceKind::Image),
+            &got("image/jpeg", &[0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0])
+        ));
+        assert!(!image_got_html(
+            &req(ResourceKind::Image),
+            &got("image/svg+xml", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+        ));
+        // 画像以外の素材と、取得失敗は対象外。
+        assert!(!image_got_html(
+            &req(ResourceKind::Style),
+            &got("text/html", b"page")
+        ));
+        let err: anyhow::Result<fetch::Fetched> = Err(anyhow::anyhow!("fetch failed"));
+        assert!(!image_got_html(&req(ResourceKind::Image), &err));
     }
 
     #[test]

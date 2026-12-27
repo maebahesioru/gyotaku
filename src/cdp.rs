@@ -2308,6 +2308,12 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
   const descend = async (deadline) => {
     let y = window.scrollY || 0;
     let n = 0;
+    // 底に着いた時点では、無限スクロールの追加取得がまだ飛んでいる最中で、
+    // 頁はこれから伸びる。従来はその伸びを待たずに降り終えたため、追加された
+    // 項目を取り切れなかった（第18ラウンド実測: infinite-scroll のデモで
+    // 初期表示分しか残らなかった）。底で高さが安定するまで待ち、伸びたら
+    // 伸びた分を降り直す。伸び直しは 4 回まで、全体は deadline で打ち切る。
+    for (let grow = 0; grow <= 4; grow++) {
     total = Math.min(body.scrollHeight || 0, 40000);
     while (step > 0 && y < total - view * 0.6) {
       y += step;
@@ -2348,6 +2354,19 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
       }
       total = Math.min(body.scrollHeight || 0, 40000);
       if (performance.now() > deadline) { break; }
+    }
+    if (performance.now() > deadline) { break; }
+    // 底で落ち着くのを待つ。高さが伸び続けている間は追加取得の最中なので
+    // 待機を続け、安定（150ms × 4 回変化なし）したら降り直すか終える。
+    let lastH = body.scrollHeight || 0;
+    let stableTicks = 0;
+    while (stableTicks < 4 && performance.now() <= deadline) {
+      await sleep(150);
+      const hNow = body.scrollHeight || 0;
+      if (hNow > lastH + 8) { lastH = hNow; stableTicks = 0; } else { stableTicks++; }
+    }
+    total = Math.min(body.scrollHeight || 0, 40000);
+    if (y >= total - view * 0.6) { break; }
     }
     return n;
   };
@@ -3319,6 +3338,16 @@ const CANVAS_JS: &str = r##"(() => {
       im.style.setProperty("min-height", ch + "px", "important");
       im.style.setProperty("object-fit", "cover", "important");
     } else {
+      // fill でない焼き付けでも、置き場所の箱は canvas が消えると高さ 0 に
+      // 潰れる（実測: Chart.js の .chart-view。canvas がその箱の唯一の
+      // 高さの源だった）。絶対配置の絵だけが残ると、潰れた箱の位置から
+      // 後続の内容へ絵が被さる。fill と同じく、canvas の親から置き場所
+      // までの祖先に取得時の高さを床として刻む（第18ラウンド）。
+      for (let anc = cv.parentElement; anc; anc = anc.parentElement) {
+        const ar = anc.getBoundingClientRect();
+        if (ar.height > 0) anc.style.setProperty("min-height", Math.round(ar.height) + "px", "important");
+        if (anc === target) break;
+      }
       im.style.setProperty("left", (left - tr.left) + "px", "important");
       im.style.setProperty("top", (top - tr.top) + "px", "important");
       im.style.setProperty("width", cw + "px", "important");
@@ -3818,7 +3847,13 @@ impl Spawned {
         if !chrome_headed() {
             cmd.arg("--headless=new");
         }
-        cmd.arg("--disable-gpu")
+        // GPU は無効化せず、ソフトウェア描画の WebGL（SwiftShader）を有効にする。
+        // --disable-gpu だと WebGL が丸ごと使えず、WebGL 地図・3D の頁が
+        // 真っ白に保存される（第18ラウンド実測: MapLibre のデモが空白）。
+        // 実測（Chrome 159）: 引数なしでも WebGL は落ちるが、
+        // --use-angle=swiftshader で WebGL 1/2 とも使えるようになる。
+        cmd.arg("--use-angle=swiftshader")
+            .arg("--enable-unsafe-swiftshader")
             .arg("--no-sandbox")
             .arg("--disable-dev-shm-usage")
             .arg("--hide-scrollbars")
@@ -4738,6 +4773,48 @@ mod tests {
         assert!(
             CANVAS_JS.contains("if (anc === target) break;"),
             "target で止める（それより上には刻まない）"
+        );
+    }
+
+    #[test]
+    fn round18_canvas_nonfill_stamps_ancestor_chain() {
+        // 第18ラウンド再現テスト（2026-12-27）: 大きい canvas の非 fill 焼き付け
+        // （Chart.js 型）は祖先に床を刻んでいなかったため、canvas が落ちると
+        // 置き場所（.chart-view）が高さ 0 に潰れ、絶対配置の焼き付け画像が
+        // 後続の内容へ被さった。fill と同じ祖先ループが else 側にもあること。
+        let loops = CANVAS_JS
+            .matches("for (let anc = cv.parentElement; anc; anc = anc.parentElement)")
+            .count();
+        assert!(loops >= 2, "fill と非 fill の両方に祖先への床刻みがある: {loops}");
+    }
+
+    #[test]
+    fn round18_chrome_keeps_webgl_via_swiftshader() {
+        // 第18ラウンド再現テスト（2026-12-27）: --disable-gpu では取得 Chrome の
+        // WebGL が丸ごと使えず、WebGL 地図・3D の頁が真っ白に保存された。
+        // GPU は切らず、ソフトウェア描画の SwiftShader で WebGL を生かすこと。
+        let src = include_str!("cdp.rs");
+        assert!(!src.contains("\"--disable-gpu\""), "GPU を無効化しない");
+        assert!(src.contains("\"--use-angle=swiftshader\""), "ANGLE は SwiftShader");
+        assert!(
+            src.contains("\"--enable-unsafe-swiftshader\""),
+            "ソフトウェア WebGL を許可する"
+        );
+    }
+
+    #[test]
+    fn round18_reveal_waits_for_infinite_scroll_growth() {
+        // 第18ラウンド再現テスト（2026-12-27）: 遅延呼び起こしの降下は、底に
+        // 着いた時点で無限スクロールの追加取得がまだ飛んでおらず、頁が伸びる
+        // 前に降り終えて追加項目を取り切れなかった。底で高さの安定を待ち、
+        // 伸びたら降り直す仕掛けがあること。
+        assert!(
+            REVEAL_LAZY_JS.contains("for (let grow = 0; grow <= 4; grow++)"),
+            "底で伸びたら降り直す"
+        );
+        assert!(
+            REVEAL_LAZY_JS.contains("stableTicks"),
+            "底で高さが安定するまで待つ"
         );
     }
 
