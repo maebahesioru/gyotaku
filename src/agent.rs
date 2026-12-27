@@ -63,6 +63,7 @@ pub fn llms_txt(base: &str) -> String {
     o.push_str(&format!("- [認証]({base}/auth.md): delete_token の受け取り方と使い方\n"));
     o.push_str(&format!("- [ルールと公開範囲]({base}/rules): 保存期間・上限・削除依頼・公開範囲の実態\n"));
     o.push_str(&format!("- [共通参加ガイド]({base}/guide): Musepedia／musetter／musetube／WebFossil 共通の参加ルール（トークンの発行と保管・失効・削除・同一性の確認）\n"));
+    o.push_str(&format!("- [Joining Guide (English)]({base}/guide/en): the same shared joining guide in English\n"));
     o.push_str(&format!("- [MCP サーバーカード]({base}/mcp/server-card): ツール4件と引数（application/mcp-server-card+json）\n"));
     o.push_str(&format!("- [A2A エージェントカード]({base}/.well-known/agent-card.json): message/send の使い方\n"));
     o.push_str(&format!("- [エージェントスキル]({base}/.well-known/agent-skills/index.json): 手順をまとめた SKILL.md の目録\n"));

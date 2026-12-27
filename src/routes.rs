@@ -30,6 +30,7 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/recent", get(recent_page))
         .route("/rules", get(rules_page))
         .route("/guide", get(guide_page))
+        .route("/guide/en", get(guide_en_page))
         .route("/deletion-request", get(deletion_request_page).post(deletion_request_submit))
         .route("/api/v1/deletion-requests", post(deletion_request_api))
         .route("/host/{host}", get(host_page))
@@ -329,6 +330,10 @@ async fn rules_page() -> Response {
 
 async fn guide_page() -> Response {
     page_response(StatusCode::OK, templates::guide_page())
+}
+
+async fn guide_en_page() -> Response {
+    page_response(StatusCode::OK, templates::guide_en_page())
 }
 
 #[derive(Deserialize)]
