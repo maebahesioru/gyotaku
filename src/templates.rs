@@ -63,6 +63,9 @@ html body .g-page{max-width:none !important;width:auto !important;min-width:0 !i
 .g-list{list-style:none;padding:0;margin:0;font-size:14px;color:#cfc7b7}
 .g-list li{padding:4px 0 4px 18px;position:relative}
 .g-list li:before{content:"";position:absolute;left:2px;top:14px;width:5px;height:1px;background:var(--acc)}
+.g-details summary{cursor:pointer;font-size:13px;color:var(--dim);letter-spacing:.08em;padding:4px 0}
+.g-details summary:hover{color:var(--acc)}
+.g-details .g-list{margin-top:10px}
 .g-links{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--dim);margin-top:14px}
 .g-card{border:1px solid var(--line);background:var(--bg2);padding:24px;border-radius:2px;margin:0 0 20px}
 .g-card h2{margin:0 0 8px;font-size:18px;font-weight:600;letter-spacing:.04em}
@@ -477,6 +480,8 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
     inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/rules'>ルールと公開範囲</a><a href='/api/v1/archives'>API</a></div>");
     inner.push_str(sister_section());
     inner.push_str(r#"<div class='g-sec'><h2>削除とトークンの実務メモ</h2>
+<p>削除は、作成時に一度だけ発行される削除トークンで行います（再発行はできません）。権利侵害・個人情報を理由とする削除依頼は <a href='/contact.txt'>連絡窓口（contact.txt）</a> へ。手順などの詳細は下のメモを開いてください。</p>
+<details class='g-details'><summary>実務メモを開く（削除手順・トークン・遅いページ・保存の注意）</summary>
 <ul class='g-list'>
 <li>削除トークンの入力場所: 各魚拓の削除ページ（ /a/{ID}/delete ）の入力欄です。手順は「魚拓を開く → 削除するリンク → トークンを貼って『削除する』」。APIでは DELETE /api/v1/archives/{ID} に Authorization: Bearer &lt;トークン&gt; を付けます</li>
 <li>同じURLを30分以内に再取得すると、新しく作らず既存の魚拓が返ります。このとき削除トークンは<strong>新規発行されません</strong>（応答の delete_token は空です）。削除には、最初にその魚拓を作ったときのトークンが必要です</li>
@@ -484,6 +489,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <li>保存に期限はありませんが、<strong>永続保証ではありません</strong>。障害や運営上の都合で失われることがあります。大事な魚拓は package.zip など手元にも残してください</li>
 <li>権利侵害・個人情報を理由とする削除依頼は <a href='/contact.txt'>連絡窓口（contact.txt）</a> へ。目安として1週間以内の対応を目指します。運営者情報も窓口にあります（詳しくは <a href='/rules'>ルールと公開範囲</a>）</li>
 </ul>
+</details>
 </div>"#);
     inner.push_str("</div><aside class='g-side'>");
     inner.push_str(privacy_section());
