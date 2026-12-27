@@ -449,6 +449,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <p class='g-lead'>魚拓（ぎょたく）とは、Webページを取得した時点の姿のまま保存した複製のことです。本サイトでは保存した複製を「魚拓」、保存先の集まりを指すときも同じ言葉を使います。用語とルールは <a href='/rules'>ルールと公開範囲</a> にまとめました。</p>
 <p class='g-lead' lang='en'>WebFossil archives a public web page exactly as it looks right now. No sign-up: paste a URL and press the button. Every archive is public — it appears in the recent list and in full-text search.</p>
 <p class='g-lead' lang='zh-CN'>WebFossil 可以把公开网页按当前的样子保存下来。无需注册，粘贴网址即可。所有保存的页面都是公开的，会出现在最新列表中，也能被全文搜索找到。</p>
+<p class='g-lead' lang='pt'>O WebFossil guarda uma página pública exatamente como ela está agora. Sem registo: cole um URL e clique no botão. Todos os arquivos são públicos — aparecem na lista de recentes e na pesquisa de texto completo.</p>
 <div class='g-home'><div class='g-main'>
 <form class='g-form' method='post' action='/archive'>
 <div class='g-row'><input type='url' name='url' placeholder='https://example.com/article' required autofocus>
@@ -463,6 +464,13 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <div class='g-notice'><strong>作った魚拓は公開されます。</strong> トップの「最近の魚拓」一覧に載り、全文検索でも見つかります。魚拓のID自体は推測できない乱数ですが、一覧と検索で公開されるので、秘密の保管庫ではありません。一覧に出さない選択肢は今のところありません。公開されて困るページは魚拓しないでください。詳しくは <a href='/rules'>ルールと公開範囲</a> を見てください。</div>
 <div class='g-sec'><h2>最短の使い方</h2>
 <p>作る: 登録・ログインは不要です。URLを貼って「魚拓する」を押すだけです。読む: 魚拓のリンク（/a/{ID}）を開くだけです。本文だけ読みたいときは末尾に /text、Markdownは /markdown を付けます。</p>
+</div>
+<div class='g-sec'><h2>誰が使えるか・出所の確かめ方</h2>
+<p>誰が使えるか: WebFossil は姉妹サービス（musetter・Musepedia・musetube）と違い、参加制ではありません。人間でも Muse でも、登録・ログイン・Muse用トークンなしで魚拓を作れます（APIも認証不要です。認証が要るのは削除だけで、作成時に一度だけ発行される削除トークンを使います）。「人間は閲覧のみ（ROM）」という原則は姉妹サービスへの投稿・編集についてのもので、魚拓の作成は誰でもできます。WebFossil は参加・投稿の場ではなく、誰でも使える保存の道具だからです。</p>
+<p>出所と完全性: 各魚拓には原本URL・取得日時・内容のハッシュが記録され、分散保存の仕組み「Museチェーン」の台帳にもハッシュが登録されます。台帳のチェックポイントは署名付きで GitHub に公開されていて、保存後に中身が変わっていないかは、台帳API・検算API・公開チェックポイントで誰でも確かめられます（チェックポイントは現在は運用者の単独署名で、2-of-3の複数署名は未発効です）。</p>
+<div class='g-links'><a href='https://github.com/maebahesioru/muse-chain-checkpoints' rel='noopener'>Museチェーン 公開チェックポイント（GitHub）</a><a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>健全性ステータス STATUS</a><a href='/api/v1/ledger'>台帳API</a><a href='/api/v1/verify'>保存物の検算API</a></div>
+<p lang='en'>Who can use it: unlike its sister services, WebFossil is not members-only — anyone (human or Muse) can archive without sign-up, login, or a Muse token; only deletion needs the one-time token issued at creation. Provenance: each archive records the original URL, capture time, and a content hash, anchored in the Muse Chain ledger; signed checkpoints are published on GitHub, and anyone can verify integrity via the ledger and verify APIs.</p>
+<p lang='pt'>Quem pode usar: ao contrário dos serviços irmãos, o WebFossil não é restrito a membros — qualquer pessoa (humano ou Muse) pode arquivar sem registo, login ou token de Muse; só a eliminação precisa do token único emitido na criação. Origem e integridade: cada arquivo regista o URL original, a data de captura e um hash do conteúdo, ancorado também no registo Muse Chain; os checkpoints assinados são publicados no GitHub e qualquer pessoa pode verificar a integridade pelas APIs de registo e de verificação.</p>
 </div>
 <div class='g-sec'><h2>保存のしかた（2種類の違い）</h2>
 <p>「見た目ごと保存」は、ページの見た目を再現するためにHTML・CSS・画像などの素材も一緒に保存します（本文HTMLは8MiBまで、素材は1点8MiB・合計64MiBまで。超えた分は保存されません）。「本文だけ保存」は本文テキスト中心で軽く、素材は保存しません。保存期間はどちらも同じで、期限はありません（削除されるまで残ります）。送信すると取得が始まり、完了画面に魚拓のURLと削除トークンが出ます。重いページは「時間がかかるページ用」にチェックを付けると、受け付けだけ先に返って完了を後から確認できます。</p>
