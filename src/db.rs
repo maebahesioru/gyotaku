@@ -147,7 +147,20 @@ impl Db {
                     hash TEXT NOT NULL,
                     PRIMARY KEY(archive_id, hash)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_archive_resources_hash ON archive_resources(hash);",
+                 CREATE INDEX IF NOT EXISTS idx_archive_resources_hash ON archive_resources(hash);
+                 CREATE TABLE IF NOT EXISTS deletion_requests(
+                    id TEXT PRIMARY KEY,
+                    archive_ref TEXT NOT NULL DEFAULT '',
+                    target_url TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    contact TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open'
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_deletion_requests_created
+                    ON deletion_requests(created_at DESC);",
             )?;
             // 既存DBの移行: host 列を足して JSON から埋め戻す（サイト別の履歴に使う）。
             conn.execute_batch("ALTER TABLE archives ADD COLUMN host TEXT NOT NULL DEFAULT '';")
@@ -324,6 +337,50 @@ impl Db {
             tx.execute("DELETE FROM resources WHERE refs <= 0", [])?;
             tx.commit()?;
             Ok(DeleteOutcome::Deleted(dead))
+        })
+        .await
+    }
+
+    /// 削除依頼（権利侵害・個人情報・除外依頼）の受け付け記録。
+    /// 人間が使える削除窓口（/deletion-request フォームと API）から書き込む。
+    pub async fn insert_deletion_request(
+        &self,
+        archive_ref: &str,
+        target_url: &str,
+        reason: &str,
+        detail: &str,
+        contact: &str,
+        source: &str,
+    ) -> Result<String> {
+        let id = crate::util::new_id();
+        let ret = id.clone();
+        let archive_ref = archive_ref.to_string();
+        let target_url = target_url.to_string();
+        let reason = reason.to_string();
+        let detail = detail.to_string();
+        let contact = contact.to_string();
+        let source = source.to_string();
+        self.with(move |conn| {
+            conn.execute(
+                "INSERT INTO deletion_requests (id, archive_ref, target_url, reason, detail, contact, source, created_at, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
+                params![id, archive_ref, target_url, reason, detail, contact, source, crate::util::now_ts()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(ret)
+    }
+
+    /// 同じ送信元からの直近の削除依頼数（フォームの連投抑制に使う）。
+    pub async fn count_recent_deletion_requests(&self, source: &str, since: i64) -> Result<i64> {
+        let source = source.to_string();
+        self.with(move |conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM deletion_requests WHERE source = ?1 AND created_at >= ?2",
+                params![source, since],
+                |r| r.get(0),
+            )?;
+            Ok(n)
         })
         .await
     }

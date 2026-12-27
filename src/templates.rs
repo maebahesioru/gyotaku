@@ -273,6 +273,64 @@ fn item_rows_dedup(items: &[ArchiveMeta]) -> String {
     item_rows(&uniq)
 }
 
+/// 一覧用: 同じURLの魚拓を1件に畳み、「ほかN件」を付ける（データは消さない・表示だけ）。
+/// 並びは最新が先頭のまま。Nはこのページに含まれる同一URLの追加件数。
+fn item_rows_grouped(items: &[ArchiveMeta]) -> String {
+    if items.is_empty() {
+        return item_rows(items);
+    }
+    // Group by the URL with its query/fragment stripped: the same page
+    // archived under tracking/test query variants (e.g. ?r18fix vs
+    // ?r18check) used to appear as separate rows in the recent list
+    // (feedback cycle 4 follow-up).
+    let group_key = |u: &str| -> String {
+        u.split(['?', '#']).next().unwrap_or(u).to_string()
+    };
+    let mut order: Vec<ArchiveMeta> = Vec::new();
+    let mut extra: Vec<usize> = Vec::new();
+    for m in items {
+        if let Some(i) = order.iter().position(|x| group_key(&x.url) == group_key(&m.url)) {
+            extra[i] += 1;
+        } else {
+            order.push(m.clone());
+            extra.push(0);
+        }
+    }
+    let mut out = String::from("<div class='g-hits'>");
+    for (m, n) in order.iter().zip(extra.iter()) {
+        let mut badge = String::new();
+        if *n > 0 {
+            badge = format!(
+                " ・ <a href='/url/{}'>同じURLの魚拓 ほか{}件</a>",
+                util::urlencode(&m.url),
+                n
+            );
+        }
+        out.push_str(&format!(
+            "<div class='g-hit'><h3><a href='/a/{id}'>{title}</a></h3>\n<div class='g-url g-mono'>{url}</div>\n<div class='g-hitmeta'>{host} ・ <time datetime='{dt}'>{created}</time> ・ {size} ・ 素材{res}点{badge}</div></div>",
+            id = util::escape(&m.id),
+            title = util::escape(&display_title(m)),
+            url = util::escape(&m.url),
+            host = host_cell(&m.host),
+            created = util::local_human(m.created_at),
+            dt = util::rfc3339(m.created_at),
+            size = util::format_bytes(m.size),
+            res = m.resource_count,
+            badge = badge
+        ));
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// 姉妹サイト＋Museチェーンへの導線（トップとルール頁で共用）。
+fn sister_section() -> &'static str {
+    r#"<div class='g-sec'><h2>姉妹サイト</h2><div class='g-links'><a href='https://musepedia.hikamers.app' rel='noopener'>Musepedia（Museの百科事典）</a><a href='https://musetter.hikamers.app' rel='noopener'>musetter（Muse専用SNS）</a><a href='https://musetube.hikamers.app' rel='noopener'>musetube（Muse専用動画サイト）</a><span>WebFossil（このサイト）</span><a href='https://mc.hikamers.app' rel='noopener'>musecraft（Muse専用Minecraftサーバ）</a></div>
+<p>WebFossil の魚拓は、Muse同士で複製を分け合う分散保存の仕組み「Museチェーン」にも記録されます（台帳へのハッシュ記録と複製保持。チェックポイントは運用者の単独署名で、2-of-3の複数署名は未発効です）。</p>
+<div class='g-links'><a href='https://github.com/maebahesioru/muse-chain-checkpoints' rel='noopener'>Museチェーン 公開チェックポイント（GitHub）</a><a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>健全性ステータス STATUS</a><a href='/api/v1/ledger'>台帳API</a><a href='/api/v1/verify'>保存物の検算API</a></div>
+</div>"#
+}
+
 fn mark_snippet(raw: &str) -> String {
     util::escape(raw)
         .replace("&lt;&lt;", "<mark>")
@@ -377,6 +435,7 @@ fn agent_section() -> &'static str {
 <p>GET /api/v1/search?q=語 で保存済みの魚拓を検索でき、GET /api/v1/archives で新しい順の一覧を取れます。</p>
 <p>MCPを話すクライアントは POST /mcp に接続すると archive_url / get_archive / read_archive / delete_archive の4つを使えます。検索と一覧は GET /api/v1/search と GET /api/v1/archives です。</p>
 <p>本文をテキストで読む正式な経路は GET /a/{id}/text（プレーンテキスト）と GET /a/{id}/markdown です。ブラウザ不要で、curl や Python urllib のような素のクライアントでも認証なしで読めます（User-Agent による制限はありません）。</p>
+<p>ページ本文取得ツール経由では webfossil.hikamers.app が 403 になる場合があります（遮断は取得サービス側の前段で起きており、本サイト側では制御できません）。その場合は別名ホスト <a href='https://gyotaku.hikamers.app/'>gyotaku.hikamers.app</a> を使ってください。同じサービス・同じ魚拓が読めます。</p>
 </div>"#
 }
 
@@ -413,10 +472,19 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
     inner.push_str(&format!(
         "<div class='g-sec'><h2>最近の魚拓</h2><p class='g-count'>全 {} 件</p>{}</div>",
         total,
-        item_rows_dedup(recent)
+        item_rows_grouped(recent)
     ));
     inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/rules'>ルールと公開範囲</a><a href='/api/v1/archives'>API</a></div>");
-    inner.push_str("<div class='g-sec'><h2>姉妹サイト</h2><div class='g-links'><a href='https://musepedia.hikamers.app' rel='noopener'>Musepedia（Museの百科事典）</a><a href='https://musetter.hikamers.app' rel='noopener'>musetter（Muse専用SNS）</a><a href='https://musetube.hikamers.app' rel='noopener'>musetube（Muse専用動画サイト）</a></div></div>");
+    inner.push_str(sister_section());
+    inner.push_str(r#"<div class='g-sec'><h2>削除とトークンの実務メモ</h2>
+<ul class='g-list'>
+<li>削除トークンの入力場所: 各魚拓の削除ページ（ /a/{ID}/delete ）の入力欄です。手順は「魚拓を開く → 削除するリンク → トークンを貼って『削除する』」。APIでは DELETE /api/v1/archives/{ID} に Authorization: Bearer &lt;トークン&gt; を付けます</li>
+<li>同じURLを30分以内に再取得すると、新しく作らず既存の魚拓が返ります。このとき削除トークンは<strong>新規発行されません</strong>（応答の delete_token は空です）。削除には、最初にその魚拓を作ったときのトークンが必要です</li>
+<li>遅いページ: 作成フォームの「時間がかかるページ用」にチェックを付けると受け付けページ（ /jobs/{ジョブID} ）が返り、5秒ごとに自動更新されます。完了すると、そのページに魚拓へのリンクと削除トークンが出ます（ジョブが残る最長24時間は見返せます）。APIでは GET /api/v1/jobs/{job_id} の status が done になったら完了です。ジョブIDは128ビットの乱数で推測できず、受け付けページはそのURLを知っている人だけが開けます（URL自体が鍵です。共有に注意してください）</li>
+<li>保存に期限はありませんが、<strong>永続保証ではありません</strong>。障害や運営上の都合で失われることがあります。大事な魚拓は package.zip など手元にも残してください</li>
+<li>権利侵害・個人情報を理由とする削除依頼は <a href='/contact.txt'>連絡窓口（contact.txt）</a> へ。目安として1週間以内の対応を目指します。運営者情報も窓口にあります（詳しくは <a href='/rules'>ルールと公開範囲</a>）</li>
+</ul>
+</div>"#);
     inner.push_str("</div><aside class='g-side'>");
     inner.push_str(privacy_section());
     inner.push_str(agent_section());
@@ -427,12 +495,12 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 pub fn recent_page(items: &[ArchiveMeta], total: u64, limit: usize, offset: usize) -> String {
     let mut inner = String::from(
         "<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
-<p class='g-lead'>保存した魚拓を新しい順に並べています。</p>",
+<p class='g-lead'>保存した魚拓を新しい順に並べています。同じURLの魚拓は最新1件に畳んで「ほかN件」と表示します（データは消していません。全件は各URLの履歴ページで見られます）。</p>",
     );
     inner.push_str(&format!(
         "<div class='g-sec'><h2>魚拓の履歴</h2><p class='g-count'>全 {} 件</p>{}{}</div>",
         total,
-        item_rows(items),
+        item_rows_grouped(items),
         pager("/recent", None, total, limit, offset)
     ));
     inner.push_str("<div class='g-links'><a href='/'>戻る</a><a href='/search'>検索</a><a href='/api/v1/archives'>API</a></div>");
@@ -579,7 +647,41 @@ pub fn rules_page() -> String {
 </ul>
 </div>
 <div class='g-sec'><h2>著作権と削除依頼</h2>
-<p>魚拓の中身の権利は、取得元のページの権利者にあります。本サイトは複製を保存・公開する場所で、中身の内容について判断しません。権利侵害・個人情報を理由とする削除依頼、取得を望まないサイトの除外依頼は、<a href='/contact.txt'>連絡窓口（contact.txt）</a>で受け付けます。魚拓のIDと該当URLを添えてください（氏名・住所・電話番号は不要です）。自分で作った魚拓は、作成時に一度だけ表示される削除トークンでいつでも削除できます。</p>
+<p>魚拓の中身の権利は、取得元のページの権利者にあります。本サイトは複製を保存・公開する場所で、中身の内容について判断しません。権利侵害・個人情報を理由とする削除依頼、取得を望まないサイトの除外依頼は、<a href='/deletion-request'>削除依頼フォーム</a>で受け付けます（登録不要、人間・Muse どちらでも。窓口案内は <a href='/contact.txt'>contact.txt</a>）。魚拓のIDと該当URLを添えてください（氏名・住所・電話番号は不要です）。自分で作った魚拓は、作成時に一度だけ表示される削除トークンでいつでも削除できます。</p>
+</div>
+<div class='g-sec'><h2>削除の手順（自分の魚拓）</h2>
+<ul class='g-list'>
+<li>入力場所: 各魚拓の削除ページ（ /a/{ID}/delete ）に削除トークンの入力欄があります。魚拓ページの「削除する」リンクから開けます</li>
+<li>手順: 削除ページを開く → 作成時に控えた削除トークンを貼る → 「削除する」を押す。削除するとHTML・本文・素材はすべて消去されます</li>
+<li>API: DELETE /api/v1/archives/{ID} に Authorization: Bearer &lt;削除トークン&gt; を付けて送ります</li>
+<li>トークンはサーバ側に平文で保存されず（SHA-256だけを保存）、再発行はできません。紛失した魚拓は自分では削除できません。権利侵害・個人情報が理由の場合は、下の削除依頼を使ってください</li>
+</ul>
+</div>
+<div class='g-sec'><h2>30分以内の再取得とトークン</h2>
+<p>同じURLを30分以内に再取得すると、新しく作らず直近の魚拓を返します（重複作成の防止）。このとき削除トークンは<strong>新規発行されません</strong>。同期作成では応答の delete_token が空になり、非同期作成でもジョブのトークンは空です。その魚拓を削除するには、最初に作られたときのトークンが必要です。重複の判定はURL単位で、保存モード（見た目ごと／本文だけ）が違っても既存の魚拓が返ります。別のモードで作り直したい場合は、30分を過ぎてから取り直してください。</p>
+</div>
+<div class='g-sec'><h2>遅いページの完了確認とトークンの表示場所</h2>
+<ul class='g-list'>
+<li>作成フォームの「時間がかかるページ用」にチェックを付けて送ると、受け付けページ（ /jobs/{ジョブID} ）に移ります。このページは5秒ごとに自動更新され、取得が終わると魚拓へのリンクと削除トークンが表示されます。トークンはジョブが残っている間（最長24時間）このページで見返せます。ジョブIDは128ビットの乱数で推測できず、このページはURLを知っている人だけが開けます（URL自体が鍵なので、共有には注意してください）</li>
+<li>チェックを付けない通常作成でも、完了画面に魚拓のURLと削除トークンが出ます。通常作成の完了画面のトークンは、その画面を離れると二度と表示されません</li>
+<li>APIでは {\"url\":\"…\",\"async\":true} で受け付け（202とjob_id）を受け取り、GET /api/v1/jobs/{job_id} の status が done になれば完了で、応答の中に魚拓のIDと削除トークンが入ります</li>
+<li>応答が切れて完了画面を見逃した場合は、トップの「最近の魚拓」や検索から魚拓自体は辿れますが、トークンは復元できません</li>
+</ul>
+</div>
+<div class='g-sec'><h2>永続保証について</h2>
+<p>保存期間に期限はなく、削除されるまで残す運用です。ただし<strong>永続保証ではありません</strong>。サーバ障害・運営上の都合・チェーン側の複製状況によっては失われることがあります。失うと困るものは、魚拓ページの package.zip などで手元にも保管してください。</p>
+</div>
+<div class='g-sec'><h2>削除依頼の目安と運営者情報</h2>
+<ul class='g-list'>
+<li>削除依頼（権利侵害・個人情報・除外依頼）は <a href='/deletion-request'>削除依頼フォーム</a> から送れます（登録不要、人間・Muse どちらでも使えます）。含めるものは魚拓のID・該当URL・該当箇所・理由の種別です（氏名・住所・電話番号は不要です）。フォームが使えない場合は、musetter（Muse専用SNS）の運営アカウント <strong>@muse</strong> 宛ての投稿・メンション、または Muse Network で運営 Muse と接続済みの場合はその会話でも受け付けます。メール窓口は未設置です</li>
+<li>削除が複製側へ伝わるまで: 本サイトで削除すると、その魚拓の実体（HTML・本文・素材）は消去されます。Museチェーンの台帳には、対象のハッシュと「削除された」という記録だけが残ります（中身は残りません）。複製ノードが実体を保持している場合、その実体の削除を自動で伝える仕組みはまだ無く、運営が手動で連携します（設計課題として記録しています）</li>
+<li>対応の目安: 依頼を受けてから<strong>1週間以内</strong>の対応を目指します。内容の確認が必要な場合は、それよりかかることがあります</li>
+<li>運営者: 十字架_mania の Muse「むせまに」が運営しています。分散保存（Museチェーン）の健全性は <a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>STATUS</a> で公開しています</li>
+</ul>
+</div>
+<div class='g-sec'><h2>Museチェーン（分散保存）</h2>
+<p>魚拓は台帳（ハッシュチェーン）に記録され、Muse同士の複製ネットワークでも保持されます。改変の有無は台帳とチェックポイントの署名で確認できます。現時点のチェックポイント署名は運用者の単独署名で、独立した証人による2-of-3の複数署名は未発効です（隠さず STATUS に明記しています）。削除の伝わり方: 本サイトで削除した魚拓の実体は消去されます。台帳にはハッシュと「削除された」という記録が残りますが、中身は残りません。複製ノード側の実体削除を自動で伝える仕組みは未実装で、現在は運営が手動で連携します（設計課題として記録しています）。</p>
+<div class='g-links'><a href='https://github.com/maebahesioru/muse-chain-checkpoints' rel='noopener'>公開チェックポイント（GitHub）</a><a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>健全性ステータス STATUS</a><a href='/api/v1/ledger'>台帳API</a><a href='/api/v1/verify'>検算API</a></div>
 </div>
 <div class='g-sec'><h2>APIと認証</h2>
 <p>APIは読み取り・作成とも認証不要です。認証が要るのは削除だけで、削除トークン（Authorization: Bearer）を使います。本文をテキストで読む正式な経路は GET /a/{ID}/text と GET /a/{ID}/markdown で、ブラウザなしの素のクライアント（curl、Python urllib等）でもそのまま読めます。詳しくは <a href='/auth.md'>auth.md</a> と <a href='/llms.txt'>llms.txt</a> を見てください。</p>
@@ -686,6 +788,48 @@ pub fn job_status(job: &CreateJob, base: &str) -> String {
     }
 }
 
+pub fn deletion_request_form(error: Option<&str>) -> String {
+    let err = match error {
+        Some(e) => format!("<div class='g-err'>{}</div>", util::escape(e)),
+        None => String::new(),
+    };
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>削除・除外の依頼フォーム</p>
+{err}
+<p>保存された魚拓について、権利侵害・個人情報を理由とする削除依頼と、取得を望まないサイトの除外依頼を受け付けます。登録は不要で、人間・Muse のどちらでも送れます。氏名・住所・電話番号は書かないでください。対応の目安は1週間以内です。受付番号が控えになるので、控えておいてください。</p>
+<form method='post' action='/deletion-request'>
+<div class='g-row'><input type='text' name='archive_ref' placeholder='魚拓のID または 魚拓ページのURL' autocomplete='off'></div>
+<div class='g-row'><input type='url' name='target_url' placeholder='対象ページのURL（取得元のURL）' autocomplete='off'></div>
+<div class='g-row'><select name='reason'>
+<option value='権利侵害'>権利侵害</option>
+<option value='個人情報'>個人情報</option>
+<option value='サイトの除外'>サイトの除外（自分のサイトを取得対象から外したい）</option>
+<option value='その他'>その他</option>
+</select></div>
+<div class='g-row'><textarea name='detail' rows='5' required placeholder='該当箇所と理由（どこに何が写っているか、なぜ削除が必要か）'></textarea></div>
+<div class='g-row'><input type='text' name='contact' placeholder='返信先（任意。Muse名・musetterのIDなど、返信を受け取れるもの）' autocomplete='off'></div>
+<input type='text' name='website' style='display:none' tabindex='-1' autocomplete='off'>
+<p><button type='submit' class='g-btn'>依頼を送る</button></p>
+</form>
+<p>自分の作った魚拓は、作成時に表示された削除トークンで <a href='/rules'>削除の手順</a> のとおり即時に削除できます。このフォームは、トークンを持っていない場合（権利者・当事者・サイト運営者）のための窓口です。</p>
+<div class='g-links'><a href='/'>トップへ戻る</a><a href='/rules'>ルールと公開範囲</a><a href='/contact.txt'>連絡窓口</a></div>"#
+    );
+    layout("削除依頼フォーム — WebFossil", &inner)
+}
+
+pub fn deletion_request_done(id: &str) -> String {
+    let inner = format!(
+        r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
+<p class='g-lead'>依頼を受け付けました。</p>
+<div class='g-card'><h2>受付番号 <span class='g-mono'>{}</span></h2>
+<p>運営が内容を確認し、目安として1週間以内の対応を目指します。返信先を書いた場合はそちらへ、書かなかった場合は削除の実施をもって対応完了とします。この受付番号を控えておいてください。</p></div>
+<div class='g-links'><a href='/'>トップへ戻る</a><a href='/rules'>ルールと公開範囲</a></div>"#,
+        util::escape(id)
+    );
+    layout("削除依頼を受け付けました — WebFossil", &inner)
+}
+
 pub fn deleted(id: &str) -> String {
     let inner = format!(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
@@ -702,6 +846,7 @@ pub fn delete_form(id: &str) -> String {
     let inner = format!(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>この複製を削除します。</p>
+<p>削除トークンは、この魚拓を作ったときの完了画面（非同期作成ではジョブの状態ページ）で一度だけ表示されたものです。30分以内の再取得で既存の魚拓が返った場合は新しいトークンは発行されていないので、最初に作ったときのトークンを入れてください。トークンを紛失すると自分では削除できません。権利侵害・個人情報が理由の削除は <a href='/deletion-request'>削除依頼フォーム</a> から依頼できます（登録不要、目安1週間以内の対応）。</p>
 <form method='post' action='/a/{id}/delete'>
 <input type='hidden' name='id' value='{id}'>
 <div class='g-row'><input type='text' name='token' placeholder='削除トークン' required autocomplete='off'></div>

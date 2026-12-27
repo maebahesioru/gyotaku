@@ -5,3 +5,4 @@
 *.sqlite3-shm
 *.log
 .DS_Store
+*.bak-*

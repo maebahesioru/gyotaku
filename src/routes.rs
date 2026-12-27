@@ -29,6 +29,8 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
         .route("/rules", get(rules_page))
+        .route("/deletion-request", get(deletion_request_page).post(deletion_request_submit))
+        .route("/api/v1/deletion-requests", post(deletion_request_api))
         .route("/host/{host}", get(host_page))
         .route("/url/{url}", get(url_page))
         .route("/a/{id}", get(read_html))
@@ -322,6 +324,104 @@ async fn search_page(State(st): State<Arc<service::AppState>>, Query(q): Query<L
 
 async fn rules_page() -> Response {
     page_response(StatusCode::OK, templates::rules_page())
+}
+
+#[derive(Deserialize)]
+struct DeletionRequestIn {
+    #[serde(default)]
+    archive_ref: String,
+    #[serde(default)]
+    target_url: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    contact: String,
+    /// ハニーポット（人間は触らない隠し欄）。埋まっていたら受け付けたふりをして保存しない。
+    #[serde(default)]
+    website: String,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// 削除依頼の検証と保存。戻り値は受付番号。エラーは (HTTP状態, 利用者向け文)。
+async fn store_deletion_request(
+    st: &Arc<service::AppState>,
+    headers: &HeaderMap,
+    f: &DeletionRequestIn,
+) -> Result<String, (StatusCode, String)> {
+    let archive_ref = truncate_chars(f.archive_ref.trim(), 300);
+    let target_url = truncate_chars(f.target_url.trim(), 1000);
+    let detail = truncate_chars(f.detail.trim(), 2000);
+    let contact = truncate_chars(f.contact.trim(), 300);
+    let reason = match f.reason.as_str() {
+        "権利侵害" | "個人情報" | "サイトの除外" | "その他" => f.reason.as_str(),
+        _ => "その他",
+    };
+    if archive_ref.is_empty() && target_url.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "魚拓のID（またはURL）と対象ページのURLのどちらかは必要です。".to_string()));
+    }
+    if detail.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "該当箇所と理由を書いてください。".to_string()));
+    }
+    let source = client_source(headers);
+    let now = util::now_ts();
+    match st.db.count_recent_deletion_requests(&source, now - 3600).await {
+        Ok(n) if n >= 5 => {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "短時間に多くの依頼が送られています。時間を置いてから送り直してください。".to_string()));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("[webfossil] deletion request count failed: {e:#}");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "受け付けに失敗しました。時間を置いて送り直してください。".to_string()));
+        }
+    }
+    match st.db.insert_deletion_request(&archive_ref, &target_url, reason, &detail, &contact, &source).await {
+        Ok(id) => {
+            eprintln!("[webfossil] deletion request received: {id}");
+            Ok(id)
+        }
+        Err(e) => {
+            eprintln!("[webfossil] deletion request insert failed: {e:#}");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "受け付けに失敗しました。時間を置いて送り直してください。".to_string()))
+        }
+    }
+}
+
+async fn deletion_request_page() -> Response {
+    page_response(StatusCode::OK, templates::deletion_request_form(None))
+}
+
+async fn deletion_request_submit(
+    State(st): State<Arc<service::AppState>>,
+    headers: HeaderMap,
+    Form(f): Form<DeletionRequestIn>,
+) -> Response {
+    if !f.website.trim().is_empty() {
+        // ハニーポットに触れた送信は保存せず、受け付けたふりをする。
+        return page_response(StatusCode::OK, templates::deletion_request_done(&util::new_id()));
+    }
+    match store_deletion_request(&st, &headers, &f).await {
+        Ok(id) => page_response(StatusCode::OK, templates::deletion_request_done(&id)),
+        Err((status, msg)) => page_response(status, templates::deletion_request_form(Some(&msg))),
+    }
+}
+
+async fn deletion_request_api(
+    State(st): State<Arc<service::AppState>>,
+    headers: HeaderMap,
+    Json(f): Json<DeletionRequestIn>,
+) -> Response {
+    if !f.website.trim().is_empty() {
+        return (StatusCode::OK, Json(json!({"id": util::new_id(), "status": "received"}))).into_response();
+    }
+    match store_deletion_request(&st, &headers, &f).await {
+        Ok(id) => (StatusCode::OK, Json(json!({"id": id, "status": "received"}))).into_response(),
+        Err((status, msg)) => (status, Json(json!({"error": msg}))).into_response(),
+    }
 }
 
 async fn style_css() -> Response {

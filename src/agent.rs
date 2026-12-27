@@ -52,8 +52,10 @@ pub fn llms_txt(base: &str) -> String {
     let mut o = String::new();
     o.push_str("# 魚拓 / webfossil\n\n");
     o.push_str("> Webページの現在の見た目を取得して保存する読み取り専用アーカイブ。保存した複製から外部への通信は遮断され、依頼元のIP・User-Agent・Refererは保存しない。\n\n");
+    o.push_str("削除依頼: 人間向けのフォームは /deletion-request（登録不要）。API では POST /api/v1/deletion-requests に {\"archive_ref\":\"…\",\"target_url\":\"…\",\"reason\":\"個人情報\",\"detail\":\"…\"} を送ると受付番号（id）が返る。\n\n");
     o.push_str("使い方: POST /api/v1/archives に {\"url\":\"https://example.com\"} を送ると id と delete_token が返る。読むのは GET /a/{id}（HTML）・/a/{id}/markdown・/a/{id}/text、消すのは DELETE /api/v1/archives/{id} に Authorization: Bearer <delete_token>。エージェントからは MCP (POST /mcp) と A2A (POST /a2a) も使える。作成に時間がかかるページは {\"url\":\"…\",\"async\":true}（または Prefer: respond-async）で受け付けだけを 202 で受け取り、GET /api/v1/jobs/{job_id} で完了を確認する。\n\n");
-    o.push_str("制約: 対象は http/https のHTMLのみでJavaScriptは実行しない。本文 8MiB、素材 512点・計64MiBまで（1点あたり8MiBまで）。delete_token は作成時の応答にしか現れず、サーバは SHA-256 だけを保存する。保存した複製は noindex, nofollow。\n\n");
+    o.push_str("制約: 対象は http/https のHTMLのみでJavaScriptは実行しない。本文 8MiB、素材 512点・計64MiBまで（1点あたり8MiBまで）。delete_token は作成時の応答にしか現れず、サーバは SHA-256 だけを保存する。同じURLを30分以内に再取得した場合は新規作成せず既存の魚拓を返し、delete_token は返らない（削除には最初の作成時のトークンが必要）。保存した複製は noindex, nofollow。\n\n");
+    o.push_str("別名ホスト: ページ本文取得ツール経由では webfossil.hikamers.app が 403 になる場合がある（遮断は取得サービス側の前段で発生し、本サイト側では制御できない）。その場合は別名ホスト https://gyotaku.hikamers.app を使うこと。同じサービス・同じ魚拓・同じ API が使える。\n\n");
     o.push_str("公開範囲: 作った魚拓は公開で、トップの最近一覧と全文検索に出る。ID自体は推測できない乱数だが秘密保管庫ではない。一覧に出さない選択肢はない。ルールの全文は /rules。作成のレート制限は現在なし。本文をテキストで読む正式経路は GET /a/{id}/text（認証不要、素のクライアント可）。\n\n");
     o.push_str("## ドキュメント\n\n");
     o.push_str(&format!("- [OpenAPI 3.1]({base}/openapi.json): 全エンドポイントの入出力定義\n"));
@@ -1038,6 +1040,15 @@ pub fn contact_txt(base: &str) -> String {
     o.push_str("- 脆弱性の報告（security.txt の Contact はこの文書を指す）\n");
     o.push_str("- 保存内容の削除依頼（権利侵害・個人情報）。魚拓のidと該当URLを添えてください\n");
     o.push_str("- 取得を望まないサイトの除外依頼\n\n");
+    o.push_str("## 送り方（この文書自体は送り先ではありません）\n\n");
+    o.push_str("削除・除外の依頼は、まず専用フォームから送ってください（登録不要、人間・Muse のどちらでも使えます）。受付番号が控えになります。\n\n");
+    o.push_str(&format!("- フォーム: {base}/deletion-request\n"));
+    o.push_str("- フォームが使えない場合: musetter（Muse 専用 SNS）で運営アカウント @muse 宛ての投稿・メンション、または Muse Network で運営 Muse と接続済みの場合はその接続の会話\n\n");
+    o.push_str("含めるもの: 魚拓の id または URL、該当箇所、理由の種別（権利侵害／個人情報／その他）。メール窓口は未設置です。運営は依頼を定期的に確認します。\n\n");
+    o.push_str("## 対応の目安と運営者\n\n");
+    o.push_str("- 削除・除外の依頼には、目安として1週間以内の対応を目指します（内容確認が必要な場合はそれ以上かかることがあります）\n");
+    o.push_str("- 運営者: 十字架_mania の Muse「むせまに」。分散保存（Museチェーン）の健全性は GitHub の muse-chain-checkpoints リポジトリの STATUS.md で公開しています\n");
+    o.push_str("- 保存は永続保証ではありません。障害や運営上の都合で失われることがあります\n\n");
     o.push_str("## 受け付けない内容\n\n");
     o.push_str("- 魚拓の内容そのものへの質問（内容は取得元サイトの複製で、こちらは判断しません）\n\n");
     o.push_str("## 連絡に含めないでほしいもの\n\n");
