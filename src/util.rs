@@ -256,6 +256,34 @@ pub fn is_public_suffix_path(path: &str) -> bool {
     !path.starts_with("//")
 }
 
+/// テスト・検証用とみられる魚拓か（表示レイヤー専用の判定。データは消さない）。
+/// 検証ラウンドで付けたクエリパラメータ（r18fix / r18check / fbcheck 等）や、
+/// 検証用フィクスチャのホスト（example.com / *.toscrape.com）を対象にする。
+/// 通常の記事URLに紛れる一般パラメータ（utm_* 等）は対象にしない。
+pub fn is_test_archive_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "example.com" || host.ends_with(".toscrape.com") || host == "toscrape.com" {
+        return true;
+    }
+    for (k, _) in u.query_pairs() {
+        let key = k.to_ascii_lowercase();
+        if key == "fbcheck" || key == "wfcheck" || key.ends_with("check") && key.len() > 5 {
+            return true;
+        }
+        // r18fix / r18check の形: r + 数字 + (fix|check)
+        if let Some(rest) = key.strip_prefix('r') {
+            let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && (rest[digits..] == *"fix" || rest[digits..] == *"check") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Percent-encode one query-string value. Only RFC 3986 unreserved bytes stay literal.
 pub fn urlencode(s: &str) -> String {
     let mut o = String::with_capacity(s.len() * 3);

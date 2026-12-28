@@ -251,9 +251,10 @@ fn clamp_page(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
 }
 
 async fn home(State(st): State<Arc<service::AppState>>) -> Response {
+    // トップの一覧ではテスト・検証用を除いて10件見せるため、多めに取る。
     let (total, recent) = st
         .db
-        .list_with_total(10, 0)
+        .list_with_total(60, 0)
         .await
         .unwrap_or((0, Vec::new()));
     page_response(StatusCode::OK, templates::index(&recent, total))
