@@ -367,8 +367,13 @@ pub async fn import(data: &Path, db: &Db, dir: &Path) -> Result<ImportReport> {
                 tokio::fs::write(data.join("pages").join(format!("{id}.{ext}")), body).await?;
             }
         }
-        if let Err(e) = crate::ledger::append(data, &meta, html.as_bytes()) {
-            eprintln!("[webfossil] 台帳に書けませんでした（復元自体は成功）: {e}");
+        // unlisted は台帳にも載せない（作成経路の service.rs と同じ。
+        // 台帳APIは原本URLと直リンクを公開するため、載せると
+        // 「リンクを知る人だけ」が崩れる。復元・取り込み経路でも揃える）
+        if !meta.is_unlisted() {
+            if let Err(e) = crate::ledger::append(data, &meta, html.as_bytes()) {
+                eprintln!("[webfossil] 台帳に書けませんでした（復元自体は成功）: {e}");
+            }
         }
         tokens.push_str(&format!("{id}\t{token}\n"));
         imported += 1;

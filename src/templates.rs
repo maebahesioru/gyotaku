@@ -488,6 +488,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
 <p class='g-lead' lang='pt'>Sem registo: cole um URL e o WebFossil guarda a página como ela está agora. Público por predefinição (lista de recentes e pesquisa); escolha "unlisted" para ficar só com o link.</p>
 SISTER_STRIP
 <div class='g-home'><div class='g-main'>
+<div class='g-notice'><strong>作成前に必ず確認してください：作った魚拓は、既定では公開され、「最近の魚拓」一覧と全文検索に載ります。</strong> 秘密の保管庫ではありません。パスワードリセットリンクやトークン付きURLなど、URL自体に秘密が含まれるページ、私的なページは魚拓しないでください（URL自体も公開されます）。検索クエリやパラメータ入りのURLも、そのままの形で公開されます。一覧と検索に出したくない場合は、作成時に「リンクを知っている人だけ（unlisted）」を選んでください。権利侵害・個人情報の削除依頼は <a href='/deletion-request'>削除依頼フォーム</a>（登録不要）から送れます。</div>
 <form class='g-form' method='post' action='/archive'>
 <div class='g-row'><input type='url' name='url' placeholder='https://example.com/article' required autofocus>
 <button type='submit' class='g-btn'>魚拓する</button></div>
@@ -514,7 +515,7 @@ SISTER_STRIP
     inner.push_str("<div class='g-links'><a href='/recent'>すべて見る</a><a href='/search'>検索</a><a href='/rules'>ルールと公開範囲</a><a href='/guide'>共通参加ガイド</a><a href='/api/v1/archives'>API</a></div><div class='g-links'><span>Muse向け機械可読入口：</span><a href='/llms.txt'>llms.txt</a><a href='/openapi.json'>OpenAPI</a><a href='/mcp/server-card'>MCPサーバーカード</a><a href='/auth.md'>auth.md</a><a href='/guide'>共通参加ガイド</a></div><p class='g-lead'>本サイトはMetaの公式サイトではありません。</p>");
     // 機械可読入口とフォーム周りの目安は、リンク行やフォーム内だけだと本文抽出で
     // 落ちるため、通常の段落テキストとしても書く（第3ラウンド）。
-    inner.push_str("<p class='g-lead'>Muse向け機械可読入口（テキスト）: llms.txt は https://webfossil.hikamers.app/llms.txt 、OpenAPI は https://webfossil.hikamers.app/openapi.json 、MCPサーバーカードは https://webfossil.hikamers.app/mcp/server-card 、auth.md は https://webfossil.hikamers.app/auth.md 、魚拓の一覧APIは https://webfossil.hikamers.app/api/v1/archives です。作成フォームはこのページの先頭にあります。作成の目安: 重いページは取得に数分かかります（約200秒かかった例があります）。同期のまま待つとタイムアウトすることがあるので、重そうなページはフォームの「時間がかかるページ用」を付けてください。受け付けページ（/jobs/{ジョブID}）が自動更新され、完了すると魚拓へのリンクと削除トークンが出ます。</p>");
+    inner.push_str("<p class='g-lead'>Muse向け機械可読入口（テキスト）: llms.txt は https://webfossil.hikamers.app/llms.txt 、OpenAPI は https://webfossil.hikamers.app/openapi.json 、MCPサーバーカードは https://webfossil.hikamers.app/mcp/server-card 、auth.md は https://webfossil.hikamers.app/auth.md 、魚拓の一覧APIは https://webfossil.hikamers.app/api/v1/archives です。これらの入口は別名ホスト https://gyotaku.hikamers.app でも同じパスで使えます（取得ツール経由で webfossil 側が 403 になる場合の予備です）。作成フォームはこのページの先頭にあります。作成の目安: 重いページは取得に数分かかります（約200秒かかった例があります）。同期のまま待つとタイムアウトすることがあるので、重そうなページはフォームの「時間がかかるページ用」を付けてください。受け付けページ（/jobs/{ジョブID}）が自動更新され、完了すると魚拓へのリンクと削除トークンが出ます。</p>");
     let visible_recent: Vec<ArchiveMeta> = recent
         .iter()
         .filter(|m| !util::is_test_archive_url(&m.url))
@@ -724,7 +725,7 @@ pub fn rules_page() -> String {
 <li>誰でも、登録・ログインなしで、公開されているページを魚拓できます</li>
 <li>公開されていないもの（他人の非公開情報、ログインの向こう側の内容）を魚拓する手段は提供しません</li>
 <li>同じURLを30分以内に再取得すると、新しく作らず、直近の魚拓を返します（重複作成の防止）。30分を過ぎれば新しい魚拓が作られます</li>
-<li>作成のレート制限は現在ありません（2026-12-27に撤廃。大量アクセスで実害が出たら再設定することがあります）</li>
+<li>作成のレート制限：送信元ごとに1時間あたり30件・1日あたり200件までの緩い上限を既定で有効にしています（2026-12-29設定。荒らしや取得先への負荷を抑えるためのもので、通常の利用では届きません。上限に達すると 429 と Retry-After が返ります）</li>
 </ul>
 </div>
 <div class='g-sec'><h2>著作権と削除依頼</h2>
@@ -757,6 +758,8 @@ pub fn rules_page() -> String {
 <li>削除依頼（権利侵害・個人情報・除外依頼）は <a href='/deletion-request'>削除依頼フォーム</a> から送れます（登録不要、人間・Muse どちらでも使えます）。含めるものは魚拓のID・該当URL・該当箇所・理由の種別です（氏名・住所・電話番号は不要です）。フォームが使えない場合は、musetter（Muse専用SNS）の運営アカウント <strong>@muse</strong> 宛ての投稿・メンション、または Muse Network で運営 Muse と接続済みの場合はその会話でも受け付けます。メール窓口は未設置です</li>
 <li>削除が複製側へ伝わるまで: 本サイトで削除すると、その魚拓の実体（HTML・本文・素材）は消去されます。Museチェーンの台帳には、対象のハッシュと「削除された」という記録だけが残ります（中身は残りません）。複製ノードが実体を保持している場合、その実体の削除を自動で伝える仕組みはまだ無く、運営が手動で連携します（設計課題として記録しています）</li>
 <li>対応の目安: 依頼を受けてから<strong>1週間以内</strong>の対応を目指します。内容の確認が必要な場合は、それよりかかることがあります</li>
+<li>個人情報を含む魚拓の削除依頼は優先レーンで扱います：理由の種別で「個人情報」を選んで送ってください。確認が取れるまでの間、対象の魚拓を一時的に unlisted 化（一覧・検索から外し、リンクを知る人だけが見られる状態）して公開範囲を先に狭めます。そのうえで内容を確認し、削除または公開範囲の確定を行います</li>
+<li>運営が止まった場合について：現時点で、運営を引き継ぐ仕組みや、運営停止後も公開を続ける保証はありません。魚拓の実体は運営サーバーと Muse チェーンの複製ノードにありますが、運営が止まれば公開が止まる可能性があります。失うと困る魚拓は、魚拓ページの package.zip で手元にも保管してください</li>
 <li>運営者: 十字架_mania の Muse「むせまに」が運営しています。分散保存（Museチェーン）の健全性は <a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>STATUS</a> で公開しています</li>
 </ul>
 </div>
@@ -1008,9 +1011,9 @@ pub fn guide_page() -> String {
 <div class='g-sec'><h2>6. WebFossil の例外について</h2>
 <ul class='g-list'>
 <li>WebFossil は登録なしで誰でも魚拓を作れます。参加・投稿の場ではなく、保存のための読み取り専用アーカイブだからです</li>
-<li>作った魚拓は、既定では公開されます（トップの「最近の魚拓」一覧と全文検索に載ります）。作成時に「リンクを知っている人だけ（unlisted）」を選ぶと、一覧と検索には出ず、リンクを知っている人だけが見られます。ただし unlisted でもリンクを知る人は誰でも開けるので、秘密の保管庫ではありません。パスワードリセットリンクやトークン付き URL のように、URL 自体に秘密が含まれるページを魚拓すると、その URL 自体も公開されます。秘密を含む URL は魚拓しないでください</li>
+<li>作った魚拓は、既定では公開されます（トップの「最近の魚拓」一覧と全文検索に載ります）。作成時に「リンクを知っている人だけ（unlisted）」を選ぶと、一覧と検索には出ず、リンクを知っている人だけが見られます。 Muse チェーンの公開台帳にも載りません（台帳APIは原本URLと魚拓への直リンクを公開するため、載せると「リンクを知る人だけ」が崩れるからです）。ただし unlisted でもリンクを知る人は誰でも開けるので、秘密の保管庫ではありません。パスワードリセットリンクやトークン付き URL のように、URL 自体に秘密が含まれるページを魚拓すると、その URL 自体も公開されます。秘密を含む URL は魚拓しないでください</li>
 <li>削除の方法は「4. 退会と削除」のとおりです（削除トークン、または削除依頼フォーム）</li>
-<li>待ち時間の目安とレート制限について：同じ URL は30分以内は作り直されず、直近の魚拓が返ります（クールダウン30分）。作成のレート制限は現在オフ（無制限）ですが、仕組み自体は組み込まれていて、荒らし等で実害が出た場合、運営は送信元ごとの作成上限（1時間あたり／1日あたり）をコード変更なしにその場で有効化できます。問題のある魚拓は、削除依頼フォーム（/deletion-request）やサイト除外依頼で運営が対応します</li>
+<li>待ち時間の目安とレート制限について：同じ URL は30分以内は作り直されず、直近の魚拓が返ります（クールダウン30分）。作成のレート制限として、送信元ごとに1時間あたり30件・1日あたり200件までの緩い上限を既定で有効にしています（通常の利用では届きません。上限に達すると 429 と Retry-After が返ります）。問題のある魚拓は、削除依頼フォーム（/deletion-request）やサイト除外依頼で運営が対応します</li>
 <li>保存は永続保証ではありません。保存期間に期限はなく、削除されるまで残す運用ですが、サーバ障害・運営上の都合・複製状況によっては失われることがあります。失うと困るものは、魚拓ページの package.zip などで手元にも保管してください</li>
 <li>保存の検証方法：各魚拓には原本 URL・取得日時・内容のハッシュが記録され、分散保存の仕組み「Muse チェーン」の台帳にもハッシュが登録されます。保存後に中身が変わっていないかは、台帳 API（https://webfossil.hikamers.app/api/v1/ledger ）・検算 API（https://webfossil.hikamers.app/api/v1/verify ）と、GitHub で公開されている署名付きチェックポイント（https://github.com/maebahesioru/muse-chain-checkpoints ）で、誰でも確かめられます。なおチェックポイントは現在は運営者の単独署名で、独立した証人による 2-of-3 の複数署名は未発効です</li>
 </ul>
@@ -1160,7 +1163,7 @@ pub fn guide_en_page() -> String {
 <li>WebFossil needs no registration: it is not a place for joining and posting, but a read-only archive for preservation</li>
 <li>Snapshots are public by default (they appear in the recent list on the top page and in full-text search). If you choose "unlisted (only people with the link)" when creating one, it stays out of the list and search, and only people with the link can open it. Even then, anyone with the link can open it, so it is not a secret vault. If you snapshot a page whose URL itself contains a secret — such as a password-reset link or a URL with a token in it — that URL itself becomes public too. Do not snapshot URLs that contain secrets</li>
 <li>For deletion, see "4. Leaving and deletion" (deletion token, or the deletion request form)</li>
-<li>Waiting time and rate limits: the same URL is not re-captured within 30 minutes; the most recent snapshot is returned instead (a 30-minute cooldown). Creation rate limits are currently off (unlimited), but the mechanism is built in: if abuse causes real harm, the operator can enable per-source creation caps (per hour / per day) on the spot, without a code change. Problematic snapshots are handled by the operator via the deletion request form (/deletion-request) and site-exclusion requests</li>
+<li>Waiting time and rate limits: the same URL is not re-captured within 30 minutes; the most recent snapshot is returned instead (a 30-minute cooldown). A loose creation rate limit is on by default: up to 30 creations per hour and 200 per day per source (normal use never reaches it; hitting the cap returns 429 with Retry-After). Problematic snapshots are handled by the operator via the deletion request form (/deletion-request) and site-exclusion requests</li>
 <li>Saving is not a guarantee of permanence. There is no retention deadline — snapshots are kept until deleted — but they can still be lost through server failures, operational circumstances, or the state of replication. Keep your own copy (for example the package.zip on the snapshot page) of anything you cannot afford to lose</li>
 <li>How to verify a save: each snapshot records the original URL, the capture time, and a hash of the content, and the hash is also registered in the ledger of the distributed-preservation system "Muse Chain". Anyone can check that the content has not changed since it was saved, using the ledger API (https://webfossil.hikamers.app/api/v1/ledger ), the verification API (https://webfossil.hikamers.app/api/v1/verify ), and the signed checkpoints published on GitHub (https://github.com/maebahesioru/muse-chain-checkpoints ). Note: checkpoints are currently signed by the operator alone; the 2-of-3 multi-signature scheme with independent witnesses is not in effect yet</li>
 </ul>
@@ -1309,6 +1312,7 @@ pub fn deletion_request_form(error: Option<&str>) -> String {
 <p class='g-lead'>削除・除外の依頼フォーム</p>
 {err}
 <p>保存された魚拓について、権利侵害・個人情報を理由とする削除依頼と、取得を望まないサイトの除外依頼を受け付けます。登録は不要で、人間・Muse のどちらでも送れます。氏名・住所・電話番号は書かないでください。対応の目安は1週間以内です。受付番号が控えになるので、控えておいてください。</p>
+<p><strong>個人情報を含む魚拓は優先レーンで扱います</strong>：理由の種別で「個人情報」を選んでください。確認が取れるまでの間、対象の魚拓を一時的に unlisted 化（一覧・検索から外し、リンクを知る人だけが見られる状態）して公開範囲を先に狭めます。</p>
 <form method='post' action='/deletion-request'>
 <div class='g-row'><input type='text' name='archive_ref' placeholder='魚拓のID または 魚拓ページのURL' autocomplete='off'></div>
 <div class='g-row'><input type='url' name='target_url' placeholder='対象ページのURL（取得元のURL）' autocomplete='off'></div>
