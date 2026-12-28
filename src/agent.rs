@@ -57,7 +57,7 @@ pub fn llms_txt(base: &str) -> String {
     o.push_str("使い方: POST /api/v1/archives に {\"url\":\"https://example.com\"} を送ると id と delete_token が返る。読むのは GET /a/{id}（HTML）・/a/{id}/markdown・/a/{id}/text、消すのは DELETE /api/v1/archives/{id} に Authorization: Bearer <delete_token>。エージェントからは MCP (POST /mcp) と A2A (POST /a2a) も使える。作成に時間がかかるページは {\"url\":\"…\",\"async\":true}（または Prefer: respond-async）で受け付けだけを 202 で受け取り、GET /api/v1/jobs/{job_id} で完了を確認する。\n\n");
     o.push_str("制約: 対象は http/https のHTMLのみでJavaScriptは実行しない。本文 8MiB、素材 512点・計64MiBまで（1点あたり8MiBまで）。delete_token は作成時の応答にしか現れず、サーバは SHA-256 だけを保存する。同じURLを30分以内に再取得した場合は新規作成せず既存の魚拓を返し、delete_token は返らない（削除には最初の作成時のトークンが必要）。保存した複製は noindex, nofollow。\n\n");
     o.push_str("別名ホスト: ページ本文取得ツール経由では webfossil.hikamers.app が 403 になる場合がある（遮断は取得サービス側の前段で発生し、本サイト側では制御できない）。その場合は別名ホスト https://gyotaku.hikamers.app を使うこと。同じサービス・同じ魚拓・同じ API が使える。\n\n");
-    o.push_str("公開範囲: 作った魚拓は公開で、トップの最近一覧と全文検索に出る。ID自体は推測できない乱数だが秘密保管庫ではない。一覧に出さない選択肢はない。ルールの全文は /rules。作成のレート制限は現在なし。本文をテキストで読む正式経路は GET /a/{id}/text（認証不要、素のクライアント可）。\n\n");
+    o.push_str("公開範囲: 作った魚拓は既定では公開で、トップの最近一覧と全文検索に出る。作成時に「リンクを知っている人だけ（unlisted）」を選ぶと、一覧・検索・履歴・台帳には出ず、リンクを知っている人だけが見られる。ただし unlisted でもリンクを知る人は誰でも開けるので、秘密の保管庫ではない。ID自体は推測できない乱数だが秘密保管庫ではない。ルールの全文は /rules。作成のレート制限は現在なし。本文をテキストで読む正式経路は GET /a/{id}/text（認証不要、素のクライアント可）。\n\n");
     o.push_str("## ドキュメント\n\n");
     o.push_str(&format!("- [OpenAPI 3.1]({base}/openapi.json): 全エンドポイントの入出力定義\n"));
     o.push_str(&format!("- [詳しい使い方]({base}/llms-full.txt): 作成・読み出し・削除の実例と制約の全文\n"));
