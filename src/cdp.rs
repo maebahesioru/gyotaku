@@ -2370,19 +2370,32 @@ const REVEAL_LAZY_JS: &str = r##"(async () => {
     }
     return n;
   };
+  // 割り当て済みの絵の数。未割当の数だけ見ると、降りる途中で新しいタイルが
+  // 描画されて未割当が増える頁（Unsplash の現行実装）では「減っていない」
+  // 判定になり、割り当てが進んでいても降り直しが止まる（第19ラウンド）。
+  const countAssigned = () => Array.from(document.images).filter((im) => {
+    return !!(im.getAttribute('src') || im.getAttribute('srcset'));
+  }).length;
   let prevUnassigned = countUnassigned();
-  pass += await descend(t0 + 9000);
+  let prevAssigned = countAssigned();
+  pass += await descend(t0 + 20000);
   // 未割当の絵が減っている間は、上に戻ってもう一度降り直す。1 巡目で
   // データ取得が済んだ絵は、2 巡目で割り当てが追いつく（第11ラウンド）。
-  // 全体の上限は 30 秒。減らなければそれ以上は付き合わない。
-  for (let round = 0; round < 2; round++) {
+  // 第19ラウンド: 割り当て済みが増えている場合も「進んでいる」とみなす。
+  // 大きな絵（数 MB の AVIF 等）を並べて落とす頁では 1 巡 9 秒・全体 30 秒
+  // では割り当てが追いつかないため、1 巡 20 秒・全体 90 秒まで広げる。
+  // 進まなくなったらそれ以上は付き合わない。
+  for (let round = 0; round < 4; round++) {
     const nowUnassigned = countUnassigned();
-    if (nowUnassigned === 0 || nowUnassigned >= prevUnassigned) { break; }
+    const nowAssigned = countAssigned();
+    if (nowUnassigned === 0) { break; }
+    if (nowUnassigned >= prevUnassigned && nowAssigned <= prevAssigned) { break; }
     prevUnassigned = nowUnassigned;
-    if (performance.now() - t0 > 30000) { break; }
+    prevAssigned = nowAssigned;
+    if (performance.now() - t0 > 90000) { break; }
     window.scrollTo(0, 0);
     await sleep(120);
-    pass += await descend(Math.min(performance.now() + 9000, t0 + 30000));
+    pass += await descend(Math.min(performance.now() + 20000, t0 + 90000));
   }
   // 1 画面に収まる頁でも、固定ヘッダーの静止だけは見る（操作段の後に
   // ここが唯一の待ち場になるため）。上へ戻す動きは降りたときだけ。
@@ -4872,8 +4885,25 @@ mod tests {
             "減らなくなったら降り直しを止める"
         );
         assert!(
-            REVEAL_LAZY_JS.contains("30000"),
-            "全体の上限は 30 秒"
+            REVEAL_LAZY_JS.contains("90000"),
+            "全体の上限は 90 秒（第19ラウンドで 30 秒から拡大）"
+        );
+    }
+
+    #[test]
+    fn round19_reveal_lazy_continues_while_assignment_progresses() {
+        // 第19ラウンド再現テスト（2026-12-29）: Unsplash の頁で 287 枚中
+        // 207 枚が src 未割当のまま凍った。降りる途中で新しいタイルが
+        // 描画されると未割当は減らないため、従来の「未割当が減る間だけ
+        // 降り直す」条件では割り当てが進んでいても止まってしまう。
+        // 割り当て済みの数を数え、増えている間も降り直すこと。
+        assert!(
+            REVEAL_LAZY_JS.contains("countAssigned"),
+            "割り当て済みの絵を数える"
+        );
+        assert!(
+            REVEAL_LAZY_JS.contains("nowAssigned <= prevAssigned"),
+            "割り当ても進まなくなったら降り直しを止める"
         );
     }
 
