@@ -32,6 +32,7 @@ pub fn archive_json(meta: &ArchiveMeta, base: &str) -> Value {
         "description": meta.description,
         "host": meta.host,
         "mode": meta.mode,
+        "visibility": meta.visibility,
         "status": meta.status,
         "content_type": meta.content_type,
         "size": meta.size,
@@ -90,7 +91,7 @@ pub fn llms_full_txt(base: &str) -> String {
         "",
         "{\"url\":\"https://example.com/article\",\"mode\":\"snapshot\"}",
     ]));
-    o.push_str("\nmode は snapshot（既定・画像など素材も取得）か text（本文だけ）。応答:\n\n");
+    o.push_str("\nmode は snapshot（既定・画像など素材も取得）か text（本文だけ）。visibility は public（既定・一覧と検索に載る）か unlisted（一覧・検索・履歴に出ず、リンクを知る人だけが開ける）。応答:\n\n");
     o.push_str(&fence_join(&[
         "json",
         "{\"id\":\"Xk3pQ9vN2sLd8aHc1mZrTb\",",
@@ -262,6 +263,7 @@ pub fn openapi(base: &str) -> Value {
                     "properties": {
                         "url": { "type": "string", "format": "uri", "maxLength": 4096 },
                         "mode": { "type": "string", "enum": ["snapshot", "text"], "default": "snapshot" },
+                        "visibility": { "type": "string", "enum": ["public", "unlisted"], "default": "public", "description": "public=一覧・検索に載る（既定）。unlisted=一覧・検索・履歴に出ず、リンクを知る人だけが開ける" },
                         "async": { "type": "boolean", "default": false, "description": "true なら受け付けだけを 202 で返し、作成は裏で続ける（Prefer: respond-async でも可）" }
                     }
                 },
@@ -307,6 +309,7 @@ pub fn openapi(base: &str) -> Value {
                         "title": { "type": "string" },
                         "host": { "type": "string" },
                         "mode": { "type": "string" },
+                        "visibility": { "type": "string", "enum": ["public", "unlisted"] },
                         "status": { "type": "integer" },
                         "size": { "type": "integer" },
                         "created_at": { "type": "string", "format": "date-time" },
@@ -616,7 +619,8 @@ pub fn tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "url": { "type": "string", "description": "保存するURL", "format": "uri" },
-                        "mode": { "type": "string", "enum": ["snapshot", "text"], "default": "snapshot" }
+                        "mode": { "type": "string", "enum": ["snapshot", "text"], "default": "snapshot" },
+                        "visibility": { "type": "string", "enum": ["public", "unlisted"], "default": "public", "description": "public=一覧・検索に載る（既定）。unlisted=一覧・検索に出ず、リンクを知る人だけが見られる" }
                     },
                     "required": ["url"],
                     "additionalProperties": false
@@ -707,7 +711,8 @@ async fn call_tool(
         "archive_url" => {
             let url = require_arg(args, "url")?.to_string();
             let mode = if arg("mode") == "text" { "text" } else { "snapshot" };
-            match service::create_archive(state, source, &url, mode).await {
+            let visibility = if arg("visibility") == "unlisted" { "unlisted" } else { "public" };
+            match service::create_archive(state, source, &url, mode, visibility).await {
                 Ok(out) => {
                     let mut v = archive_json(&out.meta, &state.base);
                     if let Some(obj) = v.as_object_mut() {
@@ -949,7 +954,7 @@ pub async fn a2a_handle(state: &Arc<AppState>, req: &Value, source: &str) -> Val
         .map(|s| s.to_string())
         .unwrap_or_else(util::new_id);
     let reply = if let Some(url) = find_url(&text) {
-        match service::create_archive(state, source, &url, "snapshot").await {
+        match service::create_archive(state, source, &url, "snapshot", "public").await {
             Ok(out) => format!(
                 "保存しました。\nURL: {}\nタイトル: {}\nID: {}\nHTML: {}/a/{}\nMarkdown: {}/a/{}/markdown\nテキスト: {}/a/{}/text\n削除トークン: {}\n\n削除URLへ DELETE を送るときは Authorization: Bearer にこのトークンを使います。",
                 out.meta.url,

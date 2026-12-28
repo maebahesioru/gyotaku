@@ -429,6 +429,7 @@ mod tests {
             resource_count: 1,
             resource_bytes: 1,
             lang: "ja".to_string(),
+            visibility: "public".to_string(),
         }
     }
 

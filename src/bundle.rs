@@ -350,6 +350,7 @@ pub async fn import(data: &Path, db: &Db, dir: &Path) -> Result<ImportReport> {
             resource_count: resources.len(),
             resource_bytes: resources.iter().map(|r| r.size).sum(),
             lang: text(&v, "lang"),
+            visibility: crate::db::normalize_visibility(&text(&v, "visibility")),
         };
         let token = util::new_token();
         let delete_hash = util::sha256_hex(token.as_bytes());

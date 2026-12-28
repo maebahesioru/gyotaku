@@ -1127,6 +1127,7 @@ fn chrome_refresh_updates_outer_frame_and_keeps_body() {
         resource_count: 0,
         resource_bytes: 0,
         lang: "ja".to_string(),
+        visibility: "public".to_string(),
     };
     let base = "http://127.0.0.1:8099";
     let root_style = "font-size: 62.5%; font-family: Roboto, Arial, sans-serif";
@@ -1197,6 +1198,7 @@ fn created_page_links_original_and_copy() {
         resource_count: 0,
         resource_bytes: 0,
         lang: "ja".to_string(),
+        visibility: "public".to_string(),
     };
     let base = "http://127.0.0.1:8099";
     let page = webfossil::templates::created(&meta, "tok", base);

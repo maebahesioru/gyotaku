@@ -444,6 +444,7 @@ fn meta(id: &str, title: &str, url: &str, created_at: i64) -> webfossil::db::Arc
         resource_count: 0,
         resource_bytes: 0,
         lang: "ja".to_string(),
+        visibility: "public".to_string(),
     }
 }
 
@@ -1025,5 +1026,80 @@ async fn async_create_not_rate_limited_by_default() {
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// unlisted（リンクを知っている人だけ）: 一覧・検索・履歴・トップに出ず、
+/// 直接URLとメタデータAPIでは開け、削除トークンで消せる。
+#[tokio::test]
+async fn unlisted_capture_is_hidden_from_lists_but_reachable_by_link() {
+    let (app, dir) = app().await;
+    let cap = |url: &str, title: &str, visibility: &str| {
+        post_json(
+            "/api/v1/capture",
+            &serde_json::json!({
+                "url": url,
+                "html": format!("<html><head><title>{title}</title></head><body><p>{title}の本文です</p></body></html>"),
+                "visibility": visibility,
+            })
+            .to_string(),
+        )
+    };
+    // unlisted を1件、public を1件作る。
+    let (s, _, body) = send(&app, cap("https://ex.example/himitsu", "ひみつの頁", "unlisted")).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let vu: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(vu["visibility"], "unlisted", "{body}");
+    let unlisted_id = vu["id"].as_str().unwrap().to_string();
+    let unlisted_token = vu["delete_token"].as_str().unwrap().to_string();
+    assert!(!unlisted_token.is_empty(), "{body}");
+
+    let (s, _, body) = send(&app, cap("https://ex.example/koukai", "公開の頁", "public")).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let vp: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(vp["visibility"], "public", "{body}");
+    let public_id = vp["id"].as_str().unwrap().to_string();
+
+    // API一覧: unlisted は出ない（total にも数えない）。
+    let (_, _, body) = send(&app, get("/api/v1/archives")).await;
+    let v = json(&body);
+    assert_eq!(v["total"], 1, "{body}");
+    assert!(!body.contains(&unlisted_id), "{body}");
+    assert!(body.contains(&public_id), "{body}");
+
+    // 検索（FTS・タイトル）: unlisted は出ない。
+    let q = util::urlencode("ひみつの頁");
+    let (_, _, body) = send(&app, get(&format!("/api/v1/search?q={q}"))).await;
+    let v = json(&body);
+    assert_eq!(v["count"], 0, "{body}");
+
+    // トップと履歴: unlisted は出ない。
+    let (_, _, body) = send(&app, get("/")).await;
+    assert!(!body.contains(&unlisted_id), "トップに unlisted が出ている");
+    assert!(body.contains(&public_id), "トップに public が出ていない");
+    let (_, _, body) = send(&app, get("/recent")).await;
+    assert!(!body.contains(&unlisted_id), "履歴に unlisted が出ている");
+
+    // 直接URLとメタデータAPIでは開ける。
+    let (s, _, body) = send(&app, get(&format!("/a/{unlisted_id}"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("ひみつの頁"), "{body}");
+    let (s, _, body) = send(&app, get(&format!("/api/v1/archives/{unlisted_id}"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v = json(&body);
+    assert_eq!(v["visibility"], "unlisted", "{body}");
+
+    // 削除トークンで消せる（従来仕様どおり）。
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/v1/archives/{unlisted_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {unlisted_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&app, req).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = send(&app, get(&format!("/a/{unlisted_id}"))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
     let _ = std::fs::remove_dir_all(dir);
 }

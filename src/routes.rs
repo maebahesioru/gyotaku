@@ -251,12 +251,29 @@ fn clamp_page(limit: Option<usize>, offset: Option<usize>) -> (usize, usize) {
 }
 
 async fn home(State(st): State<Arc<service::AppState>>) -> Response {
-    // トップの一覧ではテスト・検証用を除いて10件見せるため、多めに取る。
-    let (total, recent) = st
-        .db
-        .list_with_total(60, 0)
-        .await
-        .unwrap_or((0, Vec::new()));
+    // トップの一覧ではテスト・検証用を除いて10件見せる。
+    // テスト・検証用が新しい側に固まると、固定件数だけ取って絞る従来方式では
+    // 通常の魚拓が数件しか残らない（実測で YouTube 1件だけになった）。
+    // 非テストが10件そろうまでページを繰って最大500件まで走査し、リストを痩せさせない。
+    let mut total = 0u64;
+    let mut recent: Vec<crate::db::ArchiveMeta> = Vec::new();
+    for page in 0..5 {
+        match st.db.list_with_total(100, page * 100).await {
+            Ok((t, items)) => {
+                total = t;
+                let got = items.len();
+                recent.extend(items);
+                let visible = recent
+                    .iter()
+                    .filter(|m| !crate::util::is_test_archive_url(&m.url))
+                    .count();
+                if got < 100 || visible >= 10 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
     page_response(StatusCode::OK, templates::index(&recent, total))
 }
 
@@ -521,7 +538,7 @@ async fn catch_all(State(st): State<Arc<service::AppState>>, headers: HeaderMap,
         }
     }
     let source = client_source(&headers);
-    match service::create_archive(&st, &source, &url, "snapshot").await {
+    match service::create_archive(&st, &source, &url, "snapshot", "public").await {
         Ok(out) => redirect_to(&format!("/a/{}", out.meta.id)),
         Err(e) => {
             // 失敗の理由を後から追えるように必ず1行残す（403 の原因調査が毎回盲探しになる）。
@@ -683,6 +700,10 @@ struct FormIn {
     /// 確認欄を置く場所がなく、魚拓頁の帯に公開注記が常時出ているため対象外。
     #[serde(default)]
     confirm: String,
+    /// 公開範囲: "public"（一覧・検索に載る）か "unlisted"（リンクを知る人だけ）。
+    /// 欠けていたら "public"。
+    #[serde(default)]
+    visibility: String,
 }
 
 /// ヘッダーの1行フォームから来たか（作成頁を挟まず、そのまま魚拓へ送る）。
@@ -703,7 +724,7 @@ async fn create_form(
             StatusCode::BAD_REQUEST,
             templates::error(
                 "作成前の確認が必要です",
-                "作った魚拓は公開され、「最近の魚拓」一覧と全文検索に載ります。トップページの作成フォームで、公開されることの確認チェックを入れてから送信してください。",
+                "作った魚拓は、選んだ公開範囲に応じて扱われます（公開なら「最近の魚拓」一覧と全文検索に載ります。unlisted なら一覧・検索に出ず、リンクを知っている人だけが見られます）。トップページの作成フォームで、確認チェックを入れてから送信してください。",
             ),
         );
     }
@@ -712,7 +733,7 @@ async fn create_form(
     // 非同期指定: 受け付けだけ返し、自動更新される状態頁へ送る
     // （100秒超の作成でも公開経由の応答上限に切られない）。
     if f.async_create == "1" {
-        return match service::start_create_job(&st, &source, &f.url, mode).await {
+        return match service::start_create_job(&st, &source, &f.url, mode, &f.visibility).await {
             Ok(job_id) => redirect_to(&format!("/jobs/{job_id}")),
             Err(e) => {
                 eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", f.url);
@@ -720,7 +741,7 @@ async fn create_form(
             }
         };
     }
-    match service::create_archive(&st, &source, &f.url, mode).await {
+    match service::create_archive(&st, &source, &f.url, mode, &f.visibility).await {
         // クールダウンで既存の魚拓が返った場合（トークンなし）は、その魚拓へ送る。
         Ok(out) if wants_redirect(&f.go) || out.token.is_empty() => {
             redirect_to(&format!("/a/{}", out.meta.id))
@@ -1052,6 +1073,9 @@ struct ApiIn {
     /// true なら非同期作成: 受け付け（202 + job_id）だけ返し、実作業は裏で走る。
     #[serde(default, rename = "async")]
     async_create: bool,
+    /// 公開範囲: "public"（既定、一覧・検索に載る）か "unlisted"（リンクを知る人だけ）。
+    #[serde(default)]
+    visibility: String,
 }
 
 /// Prefer: respond-async が付いているか（RFC 7240）。
@@ -1076,7 +1100,7 @@ async fn create_api(
     // 非同期指定: 作成が100秒を超えても公開経由の応答上限（約125秒）に
     // 切られないよう、受け付けだけを 202 で返し、完了は /api/v1/jobs/{id} で見る。
     if input.async_create || prefers_async(&headers) {
-        return match service::start_create_job(&st, &source, &input.url, mode).await {
+        return match service::start_create_job(&st, &source, &input.url, mode, &input.visibility).await {
             Ok(job_id) => (
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -1093,7 +1117,7 @@ async fn create_api(
             }
         };
     }
-    match service::create_archive(&st, &source, &input.url, mode).await {
+    match service::create_archive(&st, &source, &input.url, mode, &input.visibility).await {
         Ok(out) => {
             let meta = &out.meta;
             let body = json!({
@@ -1102,6 +1126,7 @@ async fn create_api(
                 "final_url": meta.final_url,
                 "title": meta.title,
                 "mode": meta.mode,
+                "visibility": meta.visibility,
                 "status": meta.status,
                 "size": meta.size,
                 "resources": meta.resource_count,
@@ -1143,6 +1168,7 @@ fn job_json(st: &service::AppState, job: &service::CreateJob) -> Value {
                     "final_url": meta.final_url,
                     "title": meta.title,
                     "mode": meta.mode,
+                    "visibility": meta.visibility,
                     "status": meta.status,
                     "size": meta.size,
                     "resources": meta.resource_count,
@@ -1194,6 +1220,9 @@ struct UploadIn {
     html: String,
     #[serde(default)]
     cookies: Vec<service::UpCookie>,
+    /// 公開範囲: "public"（既定）か "unlisted"。
+    #[serde(default)]
+    visibility: String,
 }
 
 /// ボランティアの拡張が、自分のログイン済みブラウザで描いた頁をそのまま送ってくる受け口。
@@ -1204,7 +1233,7 @@ async fn capture_api(
     Json(input): Json<UploadIn>,
 ) -> Response {
     let source = client_source(&headers);
-    match service::create_from_upload(&st, &source, &input.url, input.html, input.cookies).await {
+    match service::create_from_upload(&st, &source, &input.url, input.html, input.cookies, &input.visibility).await {
         Ok(out) => {
             let meta = &out.meta;
             let body = json!({
@@ -1213,6 +1242,7 @@ async fn capture_api(
                 "final_url": meta.final_url,
                 "title": meta.title,
                 "mode": meta.mode,
+                "visibility": meta.visibility,
                 "status": meta.status,
                 "size": meta.size,
                 "resources": meta.resource_count,

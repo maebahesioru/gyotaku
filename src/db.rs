@@ -22,6 +22,29 @@ pub struct ArchiveMeta {
     pub resource_count: usize,
     pub resource_bytes: u64,
     pub lang: String,
+    /// 公開範囲: "public"（一覧・検索に載る）か "unlisted"（リンクを知る人だけ）。
+    /// 旧データの JSON には無いので、欠けていたら "public" として読む。
+    #[serde(default = "default_visibility")]
+    pub visibility: String,
+}
+
+fn default_visibility() -> String {
+    "public".to_string()
+}
+
+impl ArchiveMeta {
+    pub fn is_unlisted(&self) -> bool {
+        self.visibility == "unlisted"
+    }
+}
+
+/// 作成入力の公開範囲を正規化する。"unlisted" 以外はすべて "public"。
+pub fn normalize_visibility(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("unlisted") {
+        "unlisted".to_string()
+    } else {
+        "public".to_string()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +205,18 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS idx_archives_url_created
                     ON archives(url_key, created_at DESC);",
             )?;
+            // 既存DBの移行: visibility 列を足して JSON から埋め戻す（公開範囲の絞り込みに使う）。
+            // 旧データの JSON には visibility が無いので、その分は 'public' のまま。
+            conn.execute_batch(
+                "ALTER TABLE archives ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public';",
+            )
+            .ok();
+            conn.execute_batch(
+                "UPDATE archives SET visibility = COALESCE(json_extract(data, '$.visibility'), 'public')
+                 WHERE COALESCE(json_extract(data, '$.visibility'), 'public') <> 'public';
+                 CREATE INDEX IF NOT EXISTS idx_archives_visibility_created
+                    ON archives(visibility, created_at DESC);",
+            )?;
             // url_key は「URL として正規化した形」に統一する（user_version で一度だけ実施）。
             // 旧データは生の文字列のままなので、日本語URL（/wiki/メインページ 等）で
             // 履歴が引けなかった。ここで全行を util::url_key で再計算して揃える。
@@ -245,15 +280,16 @@ impl Db {
             // 履歴の照合キーは正規化した形で持つ（照合側も util::url_key を通す）。
             let url_key = crate::util::url_key(&meta.url);
             tx.execute(
-                "INSERT INTO archives(id, delete_hash, created_at, data, host, url_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO archives(id, delete_hash, created_at, data, host, url_key, visibility)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     meta.id,
                     delete_hash,
                     meta.created_at,
                     json,
                     meta.host,
-                    url_key
+                    url_key,
+                    normalize_visibility(&meta.visibility)
                 ],
             )?;
             for r in &resources {
@@ -402,12 +438,14 @@ impl Db {
     }
 
     /// 新しい順の一覧（履歴用）。limit は 1..=100、offset は 0 起点。
+    /// unlisted は一覧に出さない（直接URLでのみ開ける）。
     pub async fn list_archives(&self, limit: usize, offset: usize) -> Result<Vec<ArchiveMeta>> {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset as i64;
         self.with(move |conn| {
             let mut st = conn.prepare(
-                "SELECT data FROM archives ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+                "SELECT data FROM archives WHERE visibility = 'public'
+                 ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
             )?;
             let it = st.query_map(params![limit, offset], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
@@ -431,9 +469,14 @@ impl Db {
         let limit = limit.clamp(1, 100) as i64;
         let offset = offset as i64;
         self.with(move |conn| {
-            let total: i64 = conn.query_row("SELECT COUNT(*) FROM archives", [], |r| r.get(0))?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM archives WHERE visibility = 'public'",
+                [],
+                |r| r.get(0),
+            )?;
             let mut st = conn.prepare(
-                "SELECT data FROM archives ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+                "SELECT data FROM archives WHERE visibility = 'public'
+                 ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
             )?;
             let it = st.query_map(params![limit, offset], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
@@ -494,12 +537,12 @@ impl Db {
         let offset = offset as i64;
         self.with(move |conn| {
             let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM archives WHERE host = ?1",
+                "SELECT COUNT(*) FROM archives WHERE host = ?1 AND visibility = 'public'",
                 [&host],
                 |r| r.get(0),
             )?;
             let mut st = conn.prepare(
-                "SELECT data FROM archives WHERE host = ?1
+                "SELECT data FROM archives WHERE host = ?1 AND visibility = 'public'
                  ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
             )?;
             let it = st.query_map(params![host, limit, offset], |r| r.get::<_, String>(0))?;
@@ -527,12 +570,12 @@ impl Db {
         let offset = offset as i64;
         self.with(move |conn| {
             let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM archives WHERE url_key = ?1",
+                "SELECT COUNT(*) FROM archives WHERE url_key = ?1 AND visibility = 'public'",
                 [&url_key],
                 |r| r.get(0),
             )?;
             let mut st = conn.prepare(
-                "SELECT data FROM archives WHERE url_key = ?1
+                "SELECT data FROM archives WHERE url_key = ?1 AND visibility = 'public'
                  ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
             )?;
             let it = st.query_map(params![url_key, limit, offset], |r| r.get::<_, String>(0))?;
@@ -578,7 +621,7 @@ impl Db {
                     let mut st = conn.prepare(
                         "SELECT a.data, snippet(archive_fts, 4, '<<', '>>', '…', 40)
                          FROM archive_fts JOIN archives a ON a.id = archive_fts.id
-                         WHERE archive_fts MATCH ?1
+                         WHERE archive_fts MATCH ?1 AND a.visibility = 'public'
                          ORDER BY rank LIMIT ?2 OFFSET ?3",
                     )?;
                     let it = st.query_map(params![m, limit, offset], |r| {
@@ -595,9 +638,10 @@ impl Db {
             let mut st = conn.prepare(
                 "SELECT data, json_extract(data, '$.title')
                  FROM archives
-                 WHERE json_extract(data, '$.title') LIKE ?1 ESCAPE '\\'
+                 WHERE visibility = 'public'
+                   AND (json_extract(data, '$.title') LIKE ?1 ESCAPE '\\'
                     OR json_extract(data, '$.url') LIKE ?1 ESCAPE '\\'
-                    OR json_extract(data, '$.final_url') LIKE ?1 ESCAPE '\\'
+                    OR json_extract(data, '$.final_url') LIKE ?1 ESCAPE '\\')
                  ORDER BY created_at DESC LIMIT ?2 OFFSET ?3",
             )?;
             let it = st.query_map(params![pat, limit, offset], |r| {

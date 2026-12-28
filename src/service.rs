@@ -378,6 +378,7 @@ pub async fn create_from_upload(
     raw_url: &str,
     html: String,
     cookies: Vec<UpCookie>,
+    visibility: &str,
 ) -> Result<ArchiveOutcome> {
     state.check_create_rate(source)?;
     let url = normalize_input(raw_url)?;
@@ -419,6 +420,7 @@ pub async fn create_from_upload(
         String::new(),
         if pairs.is_empty() { None } else { Some(pairs) },
         "snapshot".to_string(),
+        crate::db::normalize_visibility(visibility),
         Instant::now(),
         0,
         0,
@@ -431,6 +433,7 @@ pub async fn create_archive(
     source: &str,
     raw_url: &str,
     mode: &str,
+    visibility: &str,
 ) -> Result<ArchiveOutcome> {
     state.check_create_rate(source)?;
     // 速さ優先（mode=quick）は保存の形は snapshot と同じで、描き方だけを詰める。
@@ -454,13 +457,14 @@ pub async fn create_archive(
     let st = state.clone();
     let url_owned = url.clone();
     let mode_owned = mode.to_string();
+    let visibility_owned = crate::db::normalize_visibility(visibility);
     let joined = tokio::spawn(async move {
         let _slot = st
             .create_sem
             .acquire()
             .await
             .map_err(|_| anyhow!("作成の同時実行枠が閉じています"))?;
-        create_archive_body(&st, &url_owned, &mode_owned, quick).await
+        create_archive_body(&st, &url_owned, &mode_owned, quick, &visibility_owned).await
     })
     .await;
     match joined {
@@ -476,6 +480,7 @@ async fn create_archive_body(
     url: &Url,
     mode: &str,
     quick: bool,
+    visibility: &str,
 ) -> Result<ArchiveOutcome> {
     let started = Instant::now();
 
@@ -578,6 +583,7 @@ async fn create_archive_body(
         media_hint.to_string(),
         None,
         mode.to_string(),
+        visibility.to_string(),
         started,
         ms_html,
         ms_draw,
@@ -677,6 +683,7 @@ pub async fn start_create_job(
     source: &str,
     raw_url: &str,
     mode: &str,
+    visibility: &str,
 ) -> Result<String> {
     state.check_create_rate(source)?;
     let quick = mode == "quick";
@@ -712,6 +719,7 @@ pub async fn start_create_job(
     state.jobs.insert(id.clone(), slot.clone());
     prune_jobs(state);
     eprintln!("[webfossil] 非同期作成を受け付けました: {url}（ジョブ {id}）");
+    let visibility = crate::db::normalize_visibility(visibility);
     let st = state.clone();
     tokio::spawn(async move {
         // 枠が空くまでは queued のまま待つ（ワーカー側でも同時実行上限を維持）。
@@ -729,7 +737,7 @@ pub async fn start_create_job(
             let mut job = slot.lock().unwrap();
             job.status = JobStatus::Running;
         }
-        let out = create_archive_body(&st, &url, mode, quick).await;
+        let out = create_archive_body(&st, &url, mode, quick, &visibility).await;
         drop(permit);
         let mut job = slot.lock().unwrap();
         job.finished_at = Some(util::now_ts());
@@ -774,6 +782,7 @@ async fn finish_capture(
     media_hint: String,
     cookies: Option<Vec<fetch::CookiePair>>,
     mode: String,
+    visibility: String,
     started: Instant,
     ms_html: u64,
     ms_draw: u64,
@@ -989,6 +998,7 @@ async fn finish_capture(
         resource_count: sink.by_hash.len(),
         resource_bytes: sink.total,
         lang: rendered.lang.clone(),
+        visibility: crate::db::normalize_visibility(&visibility),
     };
 
     let page = render_page(
@@ -1017,8 +1027,12 @@ async fn finish_capture(
         .context("メタデータの保存に失敗しました")?;
     // 固定性の台帳へ1行追記する。台帳が無い/書けないことで魚拓そのものを
     // 失敗にはしない（保存は済んでいる）ので、警告だけ出して先へ進む。
-    if let Err(e) = ledger::append(&state.data, &meta, page.as_bytes()) {
-        eprintln!("[webfossil] 台帳に追記できませんでした: {e:#}");
+    // unlisted は台帳にも載せない（台帳APIは原本URLと魚拓への直リンクを公開するので、
+    // 載せると「リンクを知る人だけ」が崩れる）。
+    if !meta.is_unlisted() {
+        if let Err(e) = ledger::append(&state.data, &meta, page.as_bytes()) {
+            eprintln!("[webfossil] 台帳に追記できませんでした: {e:#}");
+        }
     }
     let ms_write = t_save.elapsed().as_millis() as u64;
     eprintln!(
