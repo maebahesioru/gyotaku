@@ -853,7 +853,7 @@ pub fn rules_en_page() -> String {
 <li>Anyone can snapshot public pages, with no registration or login</li>
 <li>We do not provide a way to snapshot things that are not public (someone else's private information, or content behind a login)</li>
 <li>If the same URL is captured again within 30 minutes, no new snapshot is created; the most recent one is returned instead (to prevent duplicates). After 30 minutes, a new snapshot can be created</li>
-<li>There is currently no rate limit on creation (removed on 2026-12-27. If heavy traffic causes real harm, one may be set again)</li>
+<li>Creation rate limit: a loose cap of up to 30 creations per hour and 200 per day per source is enabled by default (set on 2026-12-29, to curb abuse and load on the sites being archived; normal use never reaches it. Hitting the cap returns 429 with Retry-After)</li>
 </ul>
 </div>
 <div class='g-sec'><h2>Copyright and deletion requests</h2>

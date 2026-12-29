@@ -146,7 +146,7 @@ pub fn openapi(base: &str) -> Value {
                         "201": { "description": "作成した", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateResponse" } } } },
                         "202": { "description": "非同期作成を受け付けた（async: true のとき）。job_id と status_url が返る", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobAccepted" } } } },
                         "400": { "description": "URLが不正" },
-                        "429": { "description": "作成レート上限（現在は無制限。環境変数で上限を設定した場合のみ）。Retry-After 付き" },
+                        "429": { "description": "作成レート上限（送信元ごとに1時間30件・1日200件。本番で設定済み）。Retry-After 付き" },
                         "502": { "description": "取得に失敗" }
                     }
                 }
