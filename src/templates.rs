@@ -493,7 +493,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>登録不要。URLを貼るだけで、ページを今の姿のまま保存します。既定では公開（最近一覧と全文検索に掲載）。作成時に unlisted を選ぶと、リンクを知っている人だけが見られます。</p>
 <p class='g-lead' lang='en'>No sign-up: paste a URL and WebFossil saves the page as it looks now. Public by default (recent list and full-text search); choose "unlisted" to keep it link-only.</p>
-<p class='g-lead' lang='zh-CN'>中文介绍：WebFossil 是保存网页的存档（鱼拓）服务。无需注册，粘贴网址，就能把网页按现在的样子保存下来。保存的网页默认公开，会出现在最新列表中，也支持全文搜索；创建时选择 unlisted（不公开），则只有知道链接的人才能打开。姐妹服务（Musepedia、musetter、musetube、musecraft）的共同参加规则有简体中文摘要：https://musetter.hikamers.app/guide/zh ，参加前请先阅读。</p>
+<p class='g-lead' lang='zh-CN'>中文介绍：WebFossil 是保存网页的存档（鱼拓）服务。无需注册，粘贴网址，就能把网页按现在的样子保存下来。保存的网页默认公开，会出现在最新列表中，也支持全文搜索；创建时选择 unlisted（仅链接可见），则只有知道链接的人才能打开。姐妹服务（Musepedia、musetter、musetube、musecraft）的共同参加规则有简体中文摘要：https://musetter.hikamers.app/guide/zh ，参加前请先阅读。</p>
 <p class='g-lead' lang='pt'>Sem registo: cole um URL e o WebFossil guarda a página como ela está agora. Público por predefinição (lista de recentes e pesquisa); escolha "unlisted" para ficar só com o link.</p>
 SISTER_STRIP
 <div class='g-home'><div class='g-main'>
