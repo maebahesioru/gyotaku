@@ -332,6 +332,12 @@ pub fn archive_kind(url: &str) -> ArchiveKind {
     // - unsplash.com のルートとトピックページ（/t/・/topics/）は写真の一覧。
     let host = u.host_str().map(|h| h.to_ascii_lowercase()).unwrap_or_default();
     if host == "bsky.app" || host.ends_with(".bsky.app") {
+        // 例外: 個別投稿ページ（/profile/<handle>/post/<id>）は証拠価値の高い
+        // 単体の記録なので「記事・ページ」に残す（Unsplash の /photos/ と同じ考え方）。
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 4 && segs[0] == "profile" && segs[2] == "post" {
+            return ArchiveKind::Page;
+        }
         return ArchiveKind::Feed;
     }
     if host == "unsplash.com" || host.ends_with(".unsplash.com") {
@@ -439,6 +445,8 @@ mod kind_tests {
         // Bluesky のルートフィードはパスに手がかりが無いのでホストで判定する
         assert_eq!(archive_kind("https://bsky.app/"), ArchiveKind::Feed);
         assert_eq!(archive_kind("https://bsky.app/profile/example.com"), ArchiveKind::Feed);
+        // ただし個別投稿ページは「記事・ページ」に残す
+        assert_eq!(archive_kind("https://bsky.app/profile/example.com/post/3l2abc"), ArchiveKind::Page);
         // Unsplash のトピックページとルートは写真の一覧
         assert_eq!(archive_kind("https://unsplash.com/t/nature"), ArchiveKind::Feed);
         assert_eq!(archive_kind("https://unsplash.com/topics/wallpapers"), ArchiveKind::Feed);
