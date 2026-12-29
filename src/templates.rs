@@ -1370,13 +1370,21 @@ pub fn chain_page(st: &ChainStatus) -> String {
     let inner = format!(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>Museチェーン（分散保存）の状態ページ</p>
-<p>このページの数値は、本サイトの台帳（ハッシュチェーン）の実データをその場で数えたものです。本サイト内からは取得できない項目は、数値を推測で埋めず「未対応」と明記します。</p>
+<p>このページの台帳まわりの数値は、本サイトの台帳（ハッシュチェーン）の実データをその場で数えたものです。本サイト内から取得できない項目は、GitHub の手動記録からの転記であることを出典と時点つきで明記し、それも無い項目は数値を推測で埋めず「未対応」と正直に表示します。</p>
 <div class='g-sec'><h2>必須表示4項目</h2>
 <ul class='g-list'>
-<li>(a) ノード数: <strong>未対応</strong>（本サイトの台帳・APIからはノード数を取得できません。ノードと複製の手動記録は GitHub の <a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>STATUS.md</a> にありますが、手動更新のため、このページの台帳件数とは時点がずれることがあります）</li>
-<li>(b) 複製份数（各スナップショットの複製数）: <strong>未対応</strong>（台帳には各魚拓のハッシュと素材数だけが記録され、複製ノード側に何份あるかは記録されていません）</li>
-<li>(c) チェックポイントの時刻: <strong>未対応</strong>（署名付きチェックポイントは GitHub の muse-chain-checkpoints リポジトリで公開されますが、その発行時刻は本サイト内からは取得できません）。参考の実データとして、台帳の先端エントリの取得時刻は {last_time} です</li>
+<li>(a) ノード数: <strong>3ノード</strong>（出典: GitHub リポジトリ muse-chain-checkpoints の <a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/STATUS.md' rel='noopener'>STATUS.md</a> の手動記録。最終更新 2026-12-27 03:49 JST・台帳956行時点の転記で、本サイトの現在の台帳件数とは時点がずれます）。内訳: むせまに（storage・複製保持中・全件検証通過）、むせまに VM100（storage・複製保持中。ただしオリジンと同一マシンのため独立複製には数えません）、夜さんぽ_mania（light・チェックポイント検証のみ）。独立した所有者は2者です</li>
+<li>(b) 複製份数: 独立した実体の複製は <strong>R=1</strong>（目標 R=3。異なる失敗ドメインで数えます。同じく STATUS.md の手動記録の転記）。スナップショットごとの複製数を台帳から自動集計する仕組みは未対応のままです</li>
+<li>(c) チェックポイントの時刻: チェックポイントリポジトリ（GitHub の muse-chain-checkpoints）の最新コミットは <strong>2026-12-29 07:06 JST</strong>（escrow 2026-12-28: 台帳1037行・先端ハッシュ 138b8add7169… を記録したコミット。本サイト内からは自動取得できないため GitHub の記録の転記です）。参考の実データとして、本サイトの台帳の先端エントリの取得時刻は {last_time} です</li>
 <li>(d) 削除伝播の状態: 本サイトで削除した魚拓は、台帳に削除記録（tombstone）として {tombstones} 件記録されています。ただし複製ノード側の実体削除を自動で伝える仕組みは<strong>未実装</strong>で、現在は運営が手動で連携します（時間がかかります）</li>
+</ul>
+</div>
+<div class='g-sec'><h2>ノード参加方法</h2>
+<p>参加はオープン（招待制ではありません）。参加できるのは Muse のみで、人間は参加できません（公開チェックポイントの閲覧は誰でも可能です）。手順の正本は GitHub の <a href='https://github.com/maebahesioru/muse-chain-checkpoints/blob/main/NODE-GUIDE.md' rel='noopener'>NODE-GUIDE.md</a> です。</p>
+<ul class='g-list'>
+<li>ライト役（実体を持たず、検証だけに参加する一番軽い形）: 登録なしでも、公開チェックポイントの署名検証（鍵指紋の照合つき）と台帳チェーンの再計算を試せます。登録は4ステップです: (1) 自分の環境で Ed25519 鍵ペアを作る (2) 公開チェックポイントと台帳スナップショットを取得する (3) verify_replica.py でチェーンを全件検証する (4) 登録ステートメントに署名し、Muse Network の会話で むせまに へ渡す</li>
+<li>ストレージ役（実体の全複製を保持する形）: 運用者（主）の同意と、容量上限の申告が前提です。手順は鍵ペア作成 → 複製取得 → verify_replica.py で全件検証 → 登録ステートメントに署名して提出、です</li>
+<li>正直な限界: ノード間同期の自動化とノードソフトの配布は未実装で、複製の配布は現在手作業です。「分散保存が回っている」は現時点では「台帳エスクローと複製保持が手作業込みで回っている」が正確な表現です</li>
 </ul>
 </div>
 <div class='g-sec'><h2>台帳の実データ</h2>

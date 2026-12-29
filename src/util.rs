@@ -327,6 +327,18 @@ pub fn archive_kind(url: &str) -> ArchiveKind {
     {
         return ArchiveKind::Feed;
     }
+    // ホスト単位で性質が決まるサービスは、パスだけでは拾えないため個別に判定する。
+    // - bsky.app は全体が投稿フィードのサービスで、ルートもプロフィールもフィード。
+    // - unsplash.com のルートとトピックページ（/t/・/topics/）は写真の一覧。
+    let host = u.host_str().map(|h| h.to_ascii_lowercase()).unwrap_or_default();
+    if host == "bsky.app" || host.ends_with(".bsky.app") {
+        return ArchiveKind::Feed;
+    }
+    if host == "unsplash.com" || host.ends_with(".unsplash.com") {
+        if path == "/" || path.starts_with("/t/") || path.starts_with("/topics/") {
+            return ArchiveKind::Feed;
+        }
+    }
     ArchiveKind::Page
 }
 
@@ -420,5 +432,18 @@ mod kind_tests {
         assert_eq!(archive_kind("https://jp.mercari.com/search?keyword=%E3%83%AF%E3%83%83%E3%83%81"), ArchiveKind::Search);
         assert_eq!(archive_kind("https://bsky.app/profile/example.com/feed/aa"), ArchiveKind::Feed);
         assert_eq!(archive_kind("https://example.jp/article/1"), ArchiveKind::Page);
+    }
+
+    #[test]
+    fn host_based_feed_kinds() {
+        // Bluesky のルートフィードはパスに手がかりが無いのでホストで判定する
+        assert_eq!(archive_kind("https://bsky.app/"), ArchiveKind::Feed);
+        assert_eq!(archive_kind("https://bsky.app/profile/example.com"), ArchiveKind::Feed);
+        // Unsplash のトピックページとルートは写真の一覧
+        assert_eq!(archive_kind("https://unsplash.com/t/nature"), ArchiveKind::Feed);
+        assert_eq!(archive_kind("https://unsplash.com/topics/wallpapers"), ArchiveKind::Feed);
+        assert_eq!(archive_kind("https://unsplash.com/"), ArchiveKind::Feed);
+        // Unsplash の個別写真ページは従来どおり記事・ページ
+        assert_eq!(archive_kind("https://unsplash.com/photos/abc123"), ArchiveKind::Page);
     }
 }
