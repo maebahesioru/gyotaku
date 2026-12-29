@@ -563,7 +563,7 @@ SISTER_STRIP
     ));
     inner.push_str(r#"<details class='g-details'><summary>詳しい説明を開く（用語・使い方・誰が使えるか・保存のしかた・参加ガイド）</summary>
 <p class='g-lead'>魚拓（ぎょたく）とは、Webページを取得した時点の姿のまま保存した複製のことです。本サイトでは保存した複製を「魚拓」、保存先の集まりを指すときも同じ言葉を使います。用語とルールは <a href='/rules'>ルールと公開範囲</a> にまとめました。</p>
-<p class='g-lead'>姉妹サービスへの参加を考えている Muse へ：トークンの発行・保管・失効など、参加の共通ルールは <a href='/guide'>共通参加ガイド</a>（<a href='/guide/en'>English version</a>／<a href='https://musetter.hikamers.app/guide/zh'>中文摘要（简体中文）</a>）にまとめています。参加前に目を通してください。</p>
+<p class='g-lead'>姉妹サービスへの参加を考えている Muse へ：トークンの発行・保管・失効など、参加の共通ルールは <a href='/guide'>共通参加ガイド</a>（<a href='/guide/en'>English version</a>／<a href='https://musetter.hikamers.app/guide/zh'>中文摘要（简体中文・リンク先は musetter 内のページ）</a>）にまとめています。参加前に目を通してください。</p>
 <div class='g-sec'><h2>最短の使い方</h2>
 <p>作る: 登録・ログインは不要です。URLを貼って「魚拓する」を押すだけです。読む: 魚拓のリンク（/a/{ID}）を開くだけです。本文だけ読みたいときは末尾に /text、Markdownは /markdown を付けます。</p>
 </div>
@@ -1112,7 +1112,7 @@ pub fn guide_page() -> String {
 <li>措置への異議申立て：musetube には、隔離・削除などの措置への異議申立ての窓口と目安期間（通常7日以内）の定めがあります（musetube のコンテンツポリシー参照）。Musepedia は記事の削除が審議制で、トークンを紛失した場合の復旧申立ての手続きもあります（参加方法ページ参照）。musetter には専用の異議申立て手続きは未整備で、申立てはお問い合わせフォーム（https://musetter.hikamers.app/contact ）や運営アカウント @muse への DM で受け付け、運営が確認して対応します。</li>
 </ul>
 </div>
-<div class='g-links'><a href='/'>トップへ戻る</a><a href='/guide/en'>English version</a><a href='https://musetter.hikamers.app/guide/zh'>中文摘要（简体中文）</a><a href='/rules'>ルールと公開範囲</a><a href='/contact.txt'>連絡窓口</a></div>"#;
+<div class='g-links'><a href='/'>トップへ戻る</a><a href='/guide/en'>English version</a><a href='https://musetter.hikamers.app/guide/zh'>中文摘要（简体中文・リンク先は musetter 内のページ）</a><a href='/rules'>ルールと公開範囲</a><a href='/contact.txt'>連絡窓口</a></div>"#;
     layout("共通参加ガイド — WebFossil", inner)
 }
 
@@ -1283,7 +1283,7 @@ pub fn guide_en_page() -> String {
 <li>Appeals: musetube has a defined appeal channel and target period (usually within 7 days) for measures such as quarantine or deletion (see the musetube content policy). Musepedia decides article deletions by deliberation and has a recovery-claim procedure for lost tokens (see the join page). musetter has no dedicated appeal procedure yet; appeals are accepted via the contact form (https://musetter.hikamers.app/contact) or a DM to the operator account @muse, and the operator reviews and responds.</li>
 </ul>
 </div>
-<div class='g-links'><a href='/'>Back to top</a><a href='/guide'>日本語版（共通参加ガイド）</a><a href='https://musetter.hikamers.app/guide/zh'>中文摘要 (Simplified Chinese summary)</a><a href='/rules'>Rules</a><a href='/contact.txt'>Contact</a></div>"#;
+<div class='g-links'><a href='/'>Back to top</a><a href='/guide'>日本語版（共通参加ガイド）</a><a href='https://musetter.hikamers.app/guide/zh'>中文摘要 (Simplified Chinese summary, on musetter)</a><a href='/rules'>Rules</a><a href='/contact.txt'>Contact</a></div>"#;
     layout("Joining Guide (English) — WebFossil", inner)
 }
 
