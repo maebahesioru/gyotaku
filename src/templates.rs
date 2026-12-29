@@ -493,7 +493,7 @@ pub fn index(recent: &[ArchiveMeta], total: u64) -> String {
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>登録不要。URLを貼るだけで、ページを今の姿のまま保存します。既定では公開（最近一覧と全文検索に掲載）。作成時に unlisted を選ぶと、リンクを知っている人だけが見られます。</p>
 <p class='g-lead' lang='en'>No sign-up: paste a URL and WebFossil saves the page as it looks now. Public by default (recent list and full-text search); choose "unlisted" to keep it link-only.</p>
-<p class='g-lead' lang='zh-CN'>无需注册，粘贴网址即可按当前样子保存网页。默认公开（出现在最新列表并可全文搜索）；创建时选择「unlisted」则仅知道链接的人可见。</p>
+<p class='g-lead' lang='zh-CN'>中文介绍：WebFossil 是保存网页的存档（鱼拓）服务。无需注册，粘贴网址，就能把网页按现在的样子保存下来。保存的网页默认公开，会出现在最新列表中，也支持全文搜索；创建时选择 unlisted（不公开），则只有知道链接的人才能打开。姐妹服务（Musepedia、musetter、musetube、musecraft）的共同参加规则有简体中文摘要：https://musetter.hikamers.app/guide/zh ，参加前请先阅读。</p>
 <p class='g-lead' lang='pt'>Sem registo: cole um URL e o WebFossil guarda a página como ela está agora. Público por predefinição (lista de recentes e pesquisa); escolha "unlisted" para ficar só com o link.</p>
 SISTER_STRIP
 <div class='g-home'><div class='g-main'>
@@ -523,6 +523,7 @@ SISTER_STRIP
 </div>
 <p class='g-warn'>削除トークンは、作成直後の完了画面で一度だけ表示されます。魚拓を消す可能性があるなら、ボタンを押す前に控える準備をしてください。紛失すると再発行できず、その魚拓は削除できません。</p>
 </form>
+<p class='g-lead'>作成フォームの項目（テキスト版）：フォームの入力部品はテキスト取得では読み取れないため、同じ内容をここに文章で書きます。(1) 保存したいページのURL（必須）：保存したいページのURLを入力する欄です。(2) 保存のしかた：「見た目ごと保存」（見た目を再現するため、HTML・CSS・画像などの素材も一緒に保存します）か「本文だけ保存」（本文テキスト中心で軽く、素材は保存しません）のどちらかを選びます。(3) 公開範囲（必ずどちらか選んでください）：「公開する」（「最近の魚拓」一覧と全文検索に載ります）か「リンクを知っている人だけ（unlisted、一覧と検索には出ません）」のどちらかを選びます。(4) 時間がかかるページ用：チェックを付けると、受け付けだけ先に返し、完了を後から受け付けページで確認できます。(5) 確認チェック（必須）：「公開範囲を選びました」へのチェックで、公開か unlisted かの意味を理解して選んだことの確認です。(6) 送信ボタン「魚拓する」：押すと作成が始まります。</p>
 <div class='g-sec'><p>保存した魚拓は、Muse同士で複製を分け合う分散保存の仕組み「Museチェーン」にも記録されます。各魚拓の原本URL・取得日時・内容ハッシュが台帳に残り、署名付きチェックポイントが GitHub に公開されるので、保存後に中身が変わっていないかを誰でも確かめられます。</p></div>
 "#,
     );
@@ -1256,13 +1257,48 @@ pub fn guide_en_page() -> String {
     layout("Joining Guide (English) — WebFossil", inner)
 }
 
-pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
+/// 公開範囲の表示名（警告文用）。
+fn visibility_label(v: &str) -> &'static str {
+    if v == "unlisted" {
+        "unlisted（リンクを知っている人だけ）"
+    } else {
+        "公開"
+    }
+}
+
+pub fn created(
+    meta: &ArchiveMeta,
+    token: &str,
+    base: &str,
+    mismatch: Option<&(String, String)>,
+) -> String {
     let id = util::escape(&meta.id);
     let title = util::escape(&display_title(meta));
     let url = util::escape(&meta.url);
+    // クールダウンで既存の魚拓が返り、指定した公開範囲と食い違っていた
+    // 場合の警告。指定は反映されていないので、結果画面の先頭で強く出す。
+    let mismatch_warn = match mismatch {
+        Some((requested, existing)) => format!(
+            "<div class='g-notice'><strong>警告: 指定した公開範囲は反映されていません。</strong> 同じURLの魚拓が30分以内に作られていたため、新しくは作らず、既存の魚拓を返しました。既存の魚拓の公開範囲は「{}」のままで、指定した「{}」にはなっていません。公開範囲を変えたい場合は、30分を過ぎてから作り直してください（新しい魚拓が作られ、新しい削除トークンが発行されます）。</div>",
+            visibility_label(existing),
+            visibility_label(requested)
+        ),
+        None => String::new(),
+    };
+    // クールダウンで既存が返った場合（トークンなし）は、空のトークン欄を
+    // 出さず、発行されなかった旨と理由を出す。
+    let token_card = if token.is_empty() {
+        "<div class='g-card'>\n<h2>削除トークン</h2>\n<p>この応答では削除トークンは発行されませんでした。同じURLの魚拓が30分以内に作られていたため、新しくは作らず、既存の魚拓を返しています。削除には、最初にその魚拓を作ったときのトークンが必要です。</p>\n</div>".to_string()
+    } else {
+        format!(
+            "<div class='g-card'>\n<h2>削除トークン</h2>\n<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>\n<code class='g-token g-mono'>{}</code>\n<p class='g-warn'>このトークンは保存されず、SHA-256の照合にだけ使われます。</p>\n</div>",
+            util::escape(token)
+        )
+    };
     let inner = format!(
         r#"<div class='g-brand'><h1>化石</h1><span>WEBFOSSIL</span></div>
 <p class='g-lead'>保存しました。</p>
+{mismatch_warn}
 {notice}
 <div class='g-card'>
 <h2><a href='/a/{id}'>{title}</a></h2>
@@ -1271,12 +1307,7 @@ pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
 <div class='g-rowline'><span>保存日時</span><span><time datetime='{dt}'>{created}</time></span></div>
 <div class='g-rowline'><span>大きさ</span><span>{size}・素材{res}点</span></div>
 </div>
-<div class='g-card'>
-<h2>削除トークン</h2>
-<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>
-<code class='g-token g-mono'>{token}</code>
-<p class='g-warn'>このトークンは保存されず、SHA-256の照合にだけ使われます。</p>
-</div>
+{token_card}
 <div class='g-links'><a href='/a/{id}'>複製を見る</a><a href='/a/{id}/markdown'>Markdown</a><a href='/a/{id}/text'>テキスト</a><a href='/a/{id}/delete'>削除する</a><a href='/'>戻る</a></div>"#,
         id = id,
         title = title,
@@ -1286,7 +1317,8 @@ pub fn created(meta: &ArchiveMeta, token: &str, base: &str) -> String {
         dt = util::rfc3339(meta.created_at),
         size = util::format_bytes(meta.size),
         res = meta.resource_count,
-        token = util::escape(token),
+        mismatch_warn = mismatch_warn,
+        token_card = token_card,
         notice = if meta.is_unlisted() {
             "<div class='g-notice'><strong>この魚拓は unlisted（リンクを知っている人だけ）です。</strong> 「最近の魚拓」一覧・全文検索・履歴には出ません。リンクを知っている人なら誰でも開けるので、リンクの共有には注意してください。</div>"
         } else {
@@ -1327,19 +1359,17 @@ pub fn job_status(job: &CreateJob, base: &str) -> String {
                     &format!("{head}<p class='g-lead'>状態を読み直しています。</p>"),
                 );
             };
-            let mut page = created(meta, &job.token, base);
+            let mut page = created(meta, &job.token, base, job.visibility_mismatch.as_ref());
             // 状態頁ではトークンをジョブが残る間（最長24時間）見返せるので、
             // 作成完了頁の「二度と表示されません」は実態に合わせて差し替える。
-            // クールダウンで既存が返った場合（トークンなし）はその旨を出す。
-            let note = if job.token.is_empty() {
-                "同一URLの魚拓が新しかったため、作り直さず既存の魚拓を返しました（削除トークンは発行されません）。"
-            } else {
-                "このジョブが残っている間（最長24時間）は、この頁でトークンを確認できます。"
-            };
-            page = page.replace(
-                "<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>",
-                &format!("<p class='g-warn'>{note}</p>"),
-            );
+            // クールダウンで既存が返った場合（トークンなし）は、作成完了頁側の
+            // トークン欄にその旨が出るため、ここでは差し替えない。
+            if !job.token.is_empty() {
+                page = page.replace(
+                    "<p class='g-warn'>この画面を離れると二度と表示されません。必要なら今すぐ控えてください。</p>",
+                    "<p class='g-warn'>このジョブが残っている間（最長24時間）は、この頁でトークンを確認できます。</p>",
+                );
+            }
             page
         }
         JobStatus::Failed => {

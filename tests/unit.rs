@@ -1201,7 +1201,7 @@ fn created_page_links_original_and_copy() {
         visibility: "public".to_string(),
     };
     let base = "http://127.0.0.1:8099";
-    let page = webfossil::templates::created(&meta, "tok", base);
+    let page = webfossil::templates::created(&meta, "tok", base, None);
     assert!(
         page.contains("href='https://example.com/a?b=1&amp;c=2' target='_blank' rel='noopener noreferrer nofollow'"),
         "元のURL がリンクになっていない: {page}"

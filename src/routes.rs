@@ -783,11 +783,21 @@ async fn create_form(
         };
     }
     match service::create_archive(&st, &source, &f.url, mode, &f.visibility).await {
+        // クールダウンで既存の魚拓が返り、指定した公開範囲と食い違っていた
+        // 場合は、その魚拓へ送らず、結果画面でその場で警告する
+        // （ヘッダーの1行フォーム（go=1）は従来どおり送る）。
+        Ok(out) if out.visibility_mismatch.is_some() && !wants_redirect(&f.go) => page_response(
+            StatusCode::OK,
+            templates::created(&out.meta, &out.token, &st.base, out.visibility_mismatch.as_ref()),
+        ),
         // クールダウンで既存の魚拓が返った場合（トークンなし）は、その魚拓へ送る。
         Ok(out) if wants_redirect(&f.go) || out.token.is_empty() => {
             redirect_to(&format!("/a/{}", out.meta.id))
         }
-        Ok(out) => page_response(StatusCode::CREATED, templates::created(&out.meta, &out.token, &st.base)),
+        Ok(out) => page_response(
+            StatusCode::CREATED,
+            templates::created(&out.meta, &out.token, &st.base, None),
+        ),
         Err(e) => {
             eprintln!("[webfossil] 取得できませんでした: {} — {e:#}", f.url);
             create_error_response(&e, None, format!("{e:#}"))
@@ -1161,7 +1171,7 @@ async fn create_api(
     match service::create_archive(&st, &source, &input.url, mode, &input.visibility).await {
         Ok(out) => {
             let meta = &out.meta;
-            let body = json!({
+            let mut body = json!({
                 "id": meta.id,
                 "url": meta.url,
                 "final_url": meta.final_url,
@@ -1177,6 +1187,11 @@ async fn create_api(
                 "text_url": format!("{}/a/{}/text", st.base, meta.id),
                 "delete_token": out.token,
             });
+            if let Some((requested, existing)) = &out.visibility_mismatch {
+                body["visibility_mismatch"] =
+                    json!({ "requested": requested, "existing": existing });
+                body["warning"] = json!("指定した公開範囲は反映されていません。30分以内の再取得のため、既存の魚拓を返しました。公開範囲は既存の魚拓のままです。");
+            }
             (StatusCode::CREATED, Json(body)).into_response()
         }
         Err(e) => {
@@ -1219,6 +1234,11 @@ fn job_json(st: &service::AppState, job: &service::CreateJob) -> Value {
                     "text_url": format!("{}/a/{}/text", st.base, meta.id),
                     "delete_token": job.token,
                 });
+                if let Some((requested, existing)) = &job.visibility_mismatch {
+                    body["visibility_mismatch"] =
+                        json!({ "requested": requested, "existing": existing });
+                    body["warning"] = Value::String("指定した公開範囲は反映されていません。30分以内の再取得のため、既存の魚拓を返しました。公開範囲は既存の魚拓のままです。".to_string());
+                }
             }
         }
         service::JobStatus::Failed => {
@@ -1277,7 +1297,7 @@ async fn capture_api(
     match service::create_from_upload(&st, &source, &input.url, input.html, input.cookies, &input.visibility).await {
         Ok(out) => {
             let meta = &out.meta;
-            let body = json!({
+            let mut body = json!({
                 "id": meta.id,
                 "url": meta.url,
                 "final_url": meta.final_url,
@@ -1293,6 +1313,11 @@ async fn capture_api(
                 "text_url": format!("{}/a/{}/text", st.base, meta.id),
                 "delete_token": out.token,
             });
+            if let Some((requested, existing)) = &out.visibility_mismatch {
+                body["visibility_mismatch"] =
+                    json!({ "requested": requested, "existing": existing });
+                body["warning"] = json!("指定した公開範囲は反映されていません。30分以内の再取得のため、既存の魚拓を返しました。公開範囲は既存の魚拓のままです。");
+            }
             (StatusCode::CREATED, Json(body)).into_response()
         }
         Err(e) => {

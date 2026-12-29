@@ -305,6 +305,24 @@ async fn refresh_stored_chrome(state: &Arc<AppState>) {
 pub struct ArchiveOutcome {
     pub meta: ArchiveMeta,
     pub token: String,
+    /// クールダウンで既存の魚拓が返った際、利用者が指定した公開範囲と
+    /// 既存の魚拓の公開範囲が食い違っていた場合に、その組み合わせ
+    /// （指定した公開範囲, 既存の公開範囲）を持つ。新規作成の場合と、
+    /// 食い違いが無い場合は None。指定が反映されていないことを、作成の
+    /// 応答画面でその場で警告するために使う。
+    pub visibility_mismatch: Option<(String, String)>,
+}
+
+/// クールダウンで既存の魚拓が返る場合に、指定した公開範囲（正規化して
+/// 比較）と既存の公開範囲が食い違うかを判定する。食い違えば
+/// (指定した公開範囲, 既存の公開範囲) を返す。
+fn visibility_mismatch_of(requested: &str, meta: &ArchiveMeta) -> Option<(String, String)> {
+    let requested = crate::db::normalize_visibility(requested);
+    if requested != meta.visibility {
+        Some((requested, meta.visibility.clone()))
+    } else {
+        None
+    }
 }
 
 pub fn normalize_input(raw: &str) -> Result<Url> {
@@ -385,6 +403,7 @@ pub async fn create_from_upload(
     if let Some(meta) = fresh_duplicate(state, &url).await? {
         eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
         return Ok(ArchiveOutcome {
+            visibility_mismatch: visibility_mismatch_of(visibility, &meta),
             meta,
             token: String::new(),
         });
@@ -443,6 +462,7 @@ pub async fn create_archive(
     if let Some(meta) = fresh_duplicate(state, &url).await? {
         eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
         return Ok(ArchiveOutcome {
+            visibility_mismatch: visibility_mismatch_of(visibility, &meta),
             meta,
             token: String::new(),
         });
@@ -632,6 +652,9 @@ pub struct CreateJob {
     pub meta: Option<ArchiveMeta>,
     /// 完了時に一度だけ発行される削除トークン。
     pub token: String,
+    /// クールダウンで既存の魚拓が返った際、指定した公開範囲と既存の
+    /// 公開範囲が食い違っていた場合の組み合わせ（指定, 既存）。
+    pub visibility_mismatch: Option<(String, String)>,
     /// 失敗時の理由（利用者向けにそのまま見せてよい文）。
     pub error: Option<String>,
 }
@@ -700,6 +723,7 @@ pub async fn start_create_job(
         finished_at: None,
         meta: None,
         token: String::new(),
+        visibility_mismatch: None,
         error: None,
     };
     // クールダウン内の同一URLは作り直さない。ジョブは完了状態で登録する
@@ -708,6 +732,7 @@ pub async fn start_create_job(
         eprintln!("[webfossil] 同一URLの魚拓が新しいため再作成しません: {url} -> {}", meta.id);
         job.status = JobStatus::Done;
         job.finished_at = Some(now);
+        job.visibility_mismatch = visibility_mismatch_of(visibility, &meta);
         job.meta = Some(meta);
         state
             .jobs
@@ -1039,7 +1064,7 @@ async fn finish_capture(
         "[webfossil] 保存の内訳 HTML取得 {ms_html}ms / 描画 {ms_draw}ms / 素材 {ms_res}ms / 整形 {ms_asset}ms / 書き込み+DB {ms_write}ms"
     );
 
-    Ok(ArchiveOutcome { meta, token })
+    Ok(ArchiveOutcome { meta, token, visibility_mismatch: None })
 }
 
 /// 同期レンダリング結果。doc はここで生成し、この関数を出る時点で必ず drop される。
