@@ -284,6 +284,74 @@ pub fn is_test_archive_url(url: &str) -> bool {
     false
 }
 
+/// 魚拓の種別ラベル（表示レイヤー専用。URLパターンだけから判定する）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArchiveKind {
+    Demo,
+    Search,
+    Feed,
+    Page,
+}
+
+impl ArchiveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArchiveKind::Demo => "デモ・検証",
+            ArchiveKind::Search => "検索結果",
+            ArchiveKind::Feed => "フィード",
+            ArchiveKind::Page => "記事・ページ",
+        }
+    }
+    /// 通常一覧の先頭に来させない種別か（デモ・検証）。
+    pub fn demoted(self) -> bool {
+        matches!(self, ArchiveKind::Demo)
+    }
+}
+
+pub fn archive_kind(url: &str) -> ArchiveKind {
+    if is_demo_archive_url(url) {
+        return ArchiveKind::Demo;
+    }
+    let Ok(u) = reqwest::Url::parse(url.trim()) else {
+        return ArchiveKind::Page;
+    };
+    let path = u.path().to_ascii_lowercase();
+    let has_search_q = u.query_pairs().any(|(k, _)| {
+        matches!(k.to_ascii_lowercase().as_str(), "q" | "query" | "keyword" | "keywords" | "k" | "search" | "s")
+    });
+    if path.contains("search") || has_search_q {
+        return ArchiveKind::Search;
+    }
+    if path.split('/').any(|seg| seg == "feed" || seg == "feeds" || seg == "timeline")
+        || u.host_str().map(|h| h.to_ascii_lowercase().starts_with("feed.")).unwrap_or(false)
+    {
+        return ArchiveKind::Feed;
+    }
+    ArchiveKind::Page
+}
+
+/// デモ・検証らしい魚拓か（表示レイヤー専用。データは消さない）。
+/// 既存のテスト判定に加え、URLパスに demo / test / fixture / sandbox / playground の
+/// 区切りを含むものも対象にする（例: infinite-scroll.com/demo/full-page/）。
+pub fn is_demo_archive_url(url: &str) -> bool {
+    if is_test_archive_url(url) {
+        return true;
+    }
+    let Ok(u) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.starts_with("demo.") || host.starts_with("test.") {
+        return true;
+    }
+    u.path().split('/').any(|seg| {
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "demo" | "demos" | "test" | "tests" | "fixture" | "fixtures" | "sandbox" | "playground" | "example" | "examples"
+        )
+    })
+}
+
 /// Percent-encode one query-string value. Only RFC 3986 unreserved bytes stay literal.
 pub fn urlencode(s: &str) -> String {
     let mut o = String::with_capacity(s.len() * 3);
@@ -334,4 +402,23 @@ fn parse_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::{archive_kind, ArchiveKind};
+
+    #[test]
+    fn demo_urls_are_demo_kind() {
+        assert_eq!(archive_kind("https://infinite-scroll.com/demo/full-page/"), ArchiveKind::Demo);
+        assert_eq!(archive_kind("https://example.com/x"), ArchiveKind::Demo);
+        assert_eq!(archive_kind("https://books.toscrape.com/"), ArchiveKind::Demo);
+    }
+
+    #[test]
+    fn search_and_feed_kinds() {
+        assert_eq!(archive_kind("https://jp.mercari.com/search?keyword=%E3%83%AF%E3%83%83%E3%83%81"), ArchiveKind::Search);
+        assert_eq!(archive_kind("https://bsky.app/profile/example.com/feed/aa"), ArchiveKind::Feed);
+        assert_eq!(archive_kind("https://example.jp/article/1"), ArchiveKind::Page);
+    }
 }

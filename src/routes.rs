@@ -28,6 +28,7 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/archive", post(create_form))
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
+        .route("/chain", get(chain_page))
         .route("/rules", get(rules_page))
         .route("/rules/en", get(rules_en_page))
         .route("/rules/zh", get(rules_zh_page))
@@ -265,7 +266,10 @@ async fn home(State(st): State<Arc<service::AppState>>) -> Response {
                 recent.extend(items);
                 let visible = recent
                     .iter()
-                    .filter(|m| !crate::util::is_test_archive_url(&m.url))
+                    .filter(|m| {
+                        !crate::util::is_test_archive_url(&m.url)
+                            && !crate::util::archive_kind(&m.url).demoted()
+                    })
                     .count();
                 if got < 100 || visible >= 10 {
                     break;
@@ -275,6 +279,43 @@ async fn home(State(st): State<Arc<service::AppState>>) -> Response {
         }
     }
     page_response(StatusCode::OK, templates::index(&recent, total))
+}
+
+/// Museチェーン専用状態ページ（/chain）。数値は台帳の実データだけから作り、
+/// 取得できない項目はテンプレート側で「未対応」と明記する。
+async fn chain_page(State(st): State<Arc<service::AppState>>) -> Response {
+    let dir = st.data.clone();
+    let read = tokio::task::spawn_blocking(move || -> anyhow::Result<(ledger::Chain, Vec<ledger::Entry>)> {
+        let entries = ledger::read_entries(&dir)?;
+        let chain = ledger::chain(&dir)?;
+        Ok((chain, entries))
+    })
+    .await;
+    match read {
+        Ok(Ok((chain, entries))) => {
+            let tombstones = entries.iter().filter(|e| e.html_sha256.is_empty()).count();
+            let distinct: std::collections::HashSet<&str> =
+                entries.iter().map(|e| e.id.as_str()).collect();
+            let status = templates::ChainStatus {
+                ledger_entries: entries.len(),
+                distinct_archives: distinct.len(),
+                chain_ok: chain.ok,
+                broken_at: chain.broken_at,
+                last_hash: chain.last_hash,
+                last_captured_at: entries.last().map(|e| e.captured_at),
+                tombstones,
+            };
+            page_response(StatusCode::OK, templates::chain_page(&status))
+        }
+        Ok(Err(e)) => page_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            templates::error("500 Internal Server Error", &format!("台帳を読み出せませんでした: {e}")),
+        ),
+        Err(e) => page_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            templates::error("500 Internal Server Error", &format!("台帳を読み出せませんでした: {e}")),
+        ),
+    }
 }
 
 async fn recent_page(State(st): State<Arc<service::AppState>>, Query(q): Query<ListQ>) -> Response {
