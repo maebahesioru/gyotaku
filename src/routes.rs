@@ -29,6 +29,7 @@ pub fn router(state: Arc<service::AppState>) -> Router {
         .route("/search", get(search_page))
         .route("/recent", get(recent_page))
         .route("/chain", get(chain_page))
+        .route("/compare", get(compare_page))
         .route("/rules", get(rules_page))
         .route("/rules/en", get(rules_en_page))
         .route("/rules/zh", get(rules_zh_page))
@@ -397,6 +398,10 @@ async fn rules_en_page() -> Response {
 
 async fn rules_zh_page() -> Response {
     page_response(StatusCode::OK, templates::rules_zh_page())
+}
+
+async fn compare_page() -> Response {
+    page_response(StatusCode::OK, templates::compare_page())
 }
 
 async fn guide_page() -> Response {
